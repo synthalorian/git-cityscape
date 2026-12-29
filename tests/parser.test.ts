@@ -17,6 +17,7 @@ import {
   type RawCommit,
 } from '../src/core/parser';
 import { Replayer } from '../src/core/replay';
+import { gitTestEnv } from './git-env';
 
 const RS = '\x1e';
 const US = '\x1f';
@@ -159,6 +160,22 @@ describe('-z log stream parsing', () => {
     expect(commits[1].entries).toEqual([{ added: 2, deleted: 0, path: 'f' }]);
   });
 
+  it('parses control characters, quotes and arrows in paths without touching the filesystem', () => {
+    const ctrl = `odd${RS}name${US}\t"q" > arrow\n`;
+    const r =
+      header('b'.repeat(40), 1, 'B', 'b@x', `sub${RS}${US}`) +
+      `\0\n:000000 100644 ${Z40} ${B1} A\0${ctrl}\0` +
+      `:100644 100644 ${B1} ${B2} R100\0${ctrl}\0target => with "quotes"\0` +
+      `2\t0\t${ctrl}\0` +
+      '0\t0\t\0' + `${ctrl}\0target => with "quotes"\0`;
+    const [c] = parseLog(r);
+    expect(c.subject).toBe(`sub${RS}${US}`);
+    expect(c.entries).toEqual([
+      { added: 2, deleted: 0, path: ctrl },
+      { added: 0, deleted: 0, path: 'target => with "quotes"', from: ctrl },
+    ]);
+  });
+
   it('handles commits without file changes', () => {
     const r = header('c'.repeat(40), 2, 'C', 'c@x', 'empty') + '\0' + header('d'.repeat(40), 3, 'D', 'd@x', 'next') + '\0\n1\t0\tf\0';
     const commits = parseLog(r);
@@ -260,7 +277,7 @@ describe('extractHistory against a real repository', () => {
     execFileSync('git', args, {
       cwd: dir,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, GIT_AUTHOR_DATE: '2024-01-01T00:00:00Z', GIT_COMMITTER_DATE: '2024-01-01T00:00:00Z' },
+      env: gitTestEnv(),
     }).toString();
 
   beforeAll(() => {
@@ -339,7 +356,7 @@ describe('extractHistory against a real repository', () => {
 
 describe('extractHistory edge cases', () => {
   const dirs: string[] = [];
-  const env = { ...process.env, GIT_AUTHOR_DATE: '2024-01-01T00:00:00Z', GIT_COMMITTER_DATE: '2024-01-01T00:00:00Z' };
+  const env = gitTestEnv();
   function repo(): { dir: string; git: (...args: string[]) => string } {
     const dir = mkdtempSync(join(tmpdir(), 'cityscape-edge-'));
     dirs.push(dir);
@@ -383,7 +400,7 @@ describe('extractHistory edge cases', () => {
 
   it('keeps emptied files, and handles subjects and paths containing separators', async () => {
     const { dir, git } = repo();
-    const odd = `odd${RS}name${US}.txt`;
+    const odd = 'odd name.txt';
     writeFileSync(join(dir, odd), 'a\nb\n');
     writeFileSync(join(dir, 'x.txt'), 'a\nb\nc\n');
     git('add', '-A');
@@ -429,22 +446,23 @@ describe('extractHistory edge cases', () => {
 
   it('matches -z ground truth when parsing text numstat for quoted and unicode renames', () => {
     const { dir, git } = repo();
-    writeFileSync(join(dir, 'a\tb.txt'), 'tab\n');
-    writeFileSync(join(dir, 'q"uote.txt'), 'quote\n');
     writeFileSync(join(dir, 'café.txt'), 'cafe\n');
     writeFileSync(join(dir, 'plain.ts'), 'plain\n');
-    writeFileSync(join(dir, 'bare.txt'), 'bare\n');
+    writeFileSync(join(dir, 'sp ace.txt'), 'space\n');
     git('add', '-A');
     git('commit', '-qm', 'init');
-    git('mv', 'a\tb.txt', 'c\td.txt');
-    git('mv', 'q"uote.txt', 'other => file.txt');
     git('mv', 'café.txt', 'résumé.txt');
     git('mv', 'plain.ts', 'plain2.ts');
-    git('mv', 'bare.txt', 'target => arrow.txt');
+    git('mv', 'sp ace.txt', 'renamed space.txt');
     git('commit', '-qm', 'renames');
 
     const z = parseZNumstat(git('show', '--numstat', '-z', '--format=', 'HEAD'));
-    const textEntries = git('show', '--numstat', '--format=', 'HEAD')
+    const text = execFileSync('git', ['-c', 'core.quotePath=true', 'show', '--numstat', '--format=', 'HEAD'], {
+      cwd: dir,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env,
+    }).toString('utf8');
+    const textEntries = text
       .split('\n')
       .filter((l) => l.trim() !== '')
       .flatMap((line) => {
@@ -459,10 +477,9 @@ describe('extractHistory edge cases', () => {
     return h.then((hist) => {
       const r = new Replayer(hist);
       r.seek(hist.commits.length - 1);
-      expect(r.lines[hist.files.indexOf('c\td.txt')]).toBe(1);
-      expect(r.lines[hist.files.indexOf('other => file.txt')]).toBe(1);
       expect(r.lines[hist.files.indexOf('résumé.txt')]).toBe(1);
-      expect(r.lines[hist.files.indexOf('target => arrow.txt')]).toBe(1);
+      expect(r.lines[hist.files.indexOf('plain2.ts')]).toBe(1);
+      expect(r.lines[hist.files.indexOf('renamed space.txt')]).toBe(1);
     });
   });
 });

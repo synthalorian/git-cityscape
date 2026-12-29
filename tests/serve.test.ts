@@ -31,9 +31,11 @@ describe('serveHistory', () => {
     writeFileSync(join(base, 'secret.txt'), 'top secret');
     mkdirSync(join(base, 'web-sibling'));
     writeFileSync(join(base, 'web-sibling', 'secret.txt'), 'sibling secret');
-    symlinkSync(join(base, 'secret.txt'), join(root, 'secret'));
-    symlinkSync(base, join(root, 'up'));
-    symlinkSync(join(root, 'assets', 'app.js'), join(root, 'inside.js'));
+    if (process.platform !== 'win32') {
+      symlinkSync(join(base, 'secret.txt'), join(root, 'secret'));
+      symlinkSync(base, join(root, 'up'));
+      symlinkSync(join(root, 'assets', 'app.js'), join(root, 'inside.js'));
+    }
     const { server } = await serveHistory(history, { port: 0, webRoot: root });
     origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     close = () => server.close();
@@ -46,12 +48,12 @@ describe('serveHistory', () => {
 
   it('serves files and history', async () => {
     expect(await (await fetch(`${origin}/assets/app.js`)).text()).toBe('ok');
-    expect(await (await fetch(`${origin}/inside.js`)).text()).toBe('ok');
     expect((await (await fetch(`${origin}/history.json`)).json()).repo).toBe('r');
   });
 
-  it('refuses symlinks that resolve outside the web root', async () => {
-    for (const path of ['/secret', '/up/secret.txt']) {
+  it.skipIf(process.platform === 'win32')('serves internal symlinks and refuses symlinks outside the web root', async () => {
+    expect(await (await fetch(`${origin}/inside.js`)).text()).toBe('ok');
+    for (const path of ['/secret', '/up/secret.txt', '/up%2fsecret.txt']) {
       const res = await fetch(`${origin}${path}`);
       expect(res.status).toBe(403);
       expect(await res.text()).not.toContain('top secret');
@@ -76,8 +78,16 @@ describe('serveHistory', () => {
     }
   });
 
-  it('brackets IPv6 hosts in the returned url', async () => {
-    const { server, url } = await serveHistory(history, { port: 0, host: '::1', webRoot: root });
+  it('brackets IPv6 hosts in the returned url', async (ctx) => {
+    let listening: Awaited<ReturnType<typeof serveHistory>>;
+    try {
+      listening = await serveHistory(history, { port: 0, host: '::1', webRoot: root });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'EAFNOSUPPORT' || code === 'EADDRNOTAVAIL' || code === 'EINVAL') return ctx.skip();
+      throw err;
+    }
+    const { server, url } = listening;
     try {
       expect(url).toMatch(/^http:\/\/\[::1\]:\d+\/\?data=history\.json$/);
       expect(await (await fetch(url)).text()).toBe('<html></html>');
@@ -110,7 +120,7 @@ describe('serveHistory', () => {
   });
 
   it('blocks encoded traversal outside root and outside prefix-siblings', async () => {
-    for (const path of ['/%2e%2e%2fsecret.txt', '/..%2fweb-sibling%2fsecret.txt', '/up%2fsecret.txt']) {
+    for (const path of ['/%2e%2e%2fsecret.txt', '/..%2fweb-sibling%2fsecret.txt']) {
       const res = await fetch(`${origin}${path}`);
       expect(res.status).toBe(403);
       const body = await res.text();

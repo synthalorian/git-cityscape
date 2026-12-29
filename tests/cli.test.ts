@@ -9,6 +9,7 @@ import { assertSingleRevision, extractHistory, inspectBlobs, logArgs, runGit } f
 import { isRemoteSpec, repoNameFromSpec, withRepo } from '../src/cli/repo';
 import { Replayer } from '../src/core/replay';
 import { isHistory } from '../src/core/types';
+import { gitTestEnv } from './git-env';
 
 describe('parseArgs and intFlag', () => {
   it('parses positionals, aliases, --flag=value and -- termination', () => {
@@ -114,11 +115,7 @@ describe('remote spec and repo name helpers', () => {
 describe('withRepo and extraction boundaries', () => {
   let base: string;
   let repoDir: string;
-  const env = {
-    ...process.env,
-    GIT_AUTHOR_DATE: '2024-01-01T00:00:00Z',
-    GIT_COMMITTER_DATE: '2024-01-01T00:00:00Z',
-  };
+  const env = gitTestEnv();
 
   function git(cwd: string, ...args: string[]): string {
     return execFileSync('git', args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] }).toString();
@@ -235,5 +232,35 @@ describe('withRepo and extraction boundaries', () => {
     expect(map.get(nulAt8000)).toBe(1);
     expect(map.get(tree)).toBeNull();
     expect(map.get(missing)).toBeNull();
+  });
+
+  it('isolates fixture commits from ambient git identity and repository env vars', () => {
+    const prevAuthor = process.env.GIT_AUTHOR_NAME;
+    const prevCommitter = process.env.GIT_COMMITTER_NAME;
+    process.env.GIT_AUTHOR_NAME = 'Ambient Override';
+    process.env.GIT_COMMITTER_NAME = 'Ambient Override';
+    try {
+      const clean = gitTestEnv();
+      expect(clean.GIT_AUTHOR_NAME).toBeUndefined();
+      expect(clean.GIT_COMMITTER_NAME).toBeUndefined();
+      expect(clean.PATH).toBe(process.env.PATH);
+
+      const isolated = join(base, 'isolated');
+      mkdirSync(isolated);
+      execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: isolated, env: clean });
+      execFileSync('git', ['config', 'user.name', 'Tess Ter'], { cwd: isolated, env: clean });
+      execFileSync('git', ['config', 'user.email', 'tess@example.com'], { cwd: isolated, env: clean });
+      execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: isolated, env: clean });
+      writeFileSync(join(isolated, 'f.txt'), 'hi\n');
+      execFileSync('git', ['add', 'f.txt'], { cwd: isolated, env: clean });
+      execFileSync('git', ['commit', '-qm', 'init'], { cwd: isolated, env: clean });
+      const author = execFileSync('git', ['log', '-1', '--format=%an'], { cwd: isolated, env: clean }).toString().trim();
+      expect(author).toBe('Tess Ter');
+    } finally {
+      if (prevAuthor === undefined) delete process.env.GIT_AUTHOR_NAME;
+      else process.env.GIT_AUTHOR_NAME = prevAuthor;
+      if (prevCommitter === undefined) delete process.env.GIT_COMMITTER_NAME;
+      else process.env.GIT_COMMITTER_NAME = prevCommitter;
+    }
   });
 });
