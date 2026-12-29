@@ -53,6 +53,90 @@ describe('parseArgs and intFlag', () => {
   });
 });
 
+describe('CLI entry point', () => {
+  it('imports src/cli/index.ts without executing main and exposes a programmatic main()', () => {
+    const indexUrl = pathToFileURL(resolve(__dirname, '../src/cli/index.ts')).href;
+    const script = `
+      import { registerHooks } from 'node:module';
+      import { existsSync } from 'node:fs';
+      import { fileURLToPath, pathToFileURL } from 'node:url';
+      registerHooks({
+        resolve(specifier, context, nextResolve) {
+          if (specifier.startsWith('.') && specifier.endsWith('.js') && context.parentURL) {
+            const ts = fileURLToPath(new URL(specifier, context.parentURL)).replace(/\\.js$/, '.ts');
+            if (existsSync(ts)) return { url: pathToFileURL(ts).href, shortCircuit: true };
+          }
+          return nextResolve(specifier, context);
+        },
+      });
+      const writeOut = process.stdout.write.bind(process.stdout);
+      const exitCodes = [];
+      process.exit = (code) => { exitCodes.push(code ?? 0); };
+      let out = '';
+      let err = '';
+      const origLog = console.log;
+      const origErr = console.error;
+      const origWrite = process.stderr.write.bind(process.stderr);
+      console.log = (...args) => { out += args.join(' ') + '\\n'; };
+      console.error = (...args) => { err += args.join(' ') + '\\n'; };
+      process.stderr.write = (chunk) => { err += String(chunk); return true; };
+      const mod = await import(${JSON.stringify(indexUrl)});
+      await new Promise((r) => setTimeout(r, 50));
+      const importOut = out;
+      const importErr = err;
+      out = '';
+      err = '';
+      const code = await mod.main(['--help']);
+      console.log = origLog;
+      console.error = origErr;
+      process.stderr.write = origWrite;
+      writeOut(JSON.stringify({ exitCodes, importOut, importErr, code, helpOut: out, helpErr: err }));
+    `;
+    const raw = execFileSync(
+      process.execPath,
+      ['--no-warnings', '--experimental-transform-types', '--input-type=module', '-e', script, 'sentinel-arg'],
+      { encoding: 'utf8', env: gitTestEnv(), timeout: 20_000 },
+    );
+    const res = JSON.parse(raw);
+    expect(res.importOut).toBe('');
+    expect(res.importErr).toBe('');
+    expect(res.exitCodes).toEqual([]);
+    expect(res.code).toBe(0);
+    expect(res.helpOut).toContain('Usage:');
+    expect(res.exitCodes).toEqual([]);
+  });
+
+  it('runs bin/git-cityscape via main(argv) and exits with its return code or 1 on rejection', async () => {
+    const { readFileSync } = await import('node:fs');
+    const binSrc = readFileSync(resolve(__dirname, '../bin/git-cityscape'), 'utf8');
+    const base = mkdtempSync(join(tmpdir(), 'cityscape-bin-'));
+    try {
+      mkdirSync(join(base, 'bin'), { recursive: true });
+      mkdirSync(join(base, 'dist', 'node', 'cli'), { recursive: true });
+      writeFileSync(join(base, 'bin', 'git-cityscape'), binSrc);
+      writeFileSync(
+        join(base, 'dist', 'node', 'cli', 'index.js'),
+        `export async function main(argv) {
+          if (argv[0] === 'boom') throw new Error('kaput');
+          process.stdout.write('ARGS:' + JSON.stringify(argv));
+          return 7;
+        }\n`,
+      );
+      const { spawnSync } = await import('node:child_process');
+      const binPath = join(base, 'bin', 'git-cityscape');
+      const ok = spawnSync(process.execPath, [binPath, 'demo', '-o', 'x.json'], { encoding: 'utf8', timeout: 10_000 });
+      expect(ok.status).toBe(7);
+      expect(ok.stdout).toBe('ARGS:["demo","-o","x.json"]');
+
+      const bad = spawnSync(process.execPath, [binPath, 'boom'], { encoding: 'utf8', timeout: 10_000 });
+      expect(bad.status).toBe(1);
+      expect(bad.stderr).toContain('git-cityscape: kaput');
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('revision and git log argument guards', () => {
   it('accepts single revisions and rejects ranges, negations, sets and options', () => {
     for (const rev of ['HEAD', 'main', 'v1.2.3', 'HEAD~2', 'HEAD^', 'HEAD^2', 'HEAD@{1}', 'a'.repeat(40)]) {

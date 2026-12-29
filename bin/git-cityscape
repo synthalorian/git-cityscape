@@ -1,8 +1,19 @@
 #!/usr/bin/env node
-import('../dist/node/cli/index.js').catch((err) => {
-  if (err && err.code === 'ERR_MODULE_NOT_FOUND') {
-    console.error('git-cityscape: build output missing. Run `npm run build` first.');
-    process.exit(1);
-  }
-  throw err;
-});
+import('../dist/node/cli/index.js')
+  .then(
+    ({ main }) => main(process.argv.slice(2)),
+    (err) => {
+      if (err && err.code === 'ERR_MODULE_NOT_FOUND') {
+        console.error('git-cityscape: build output missing. Run `npm run build` first.');
+        process.exit(1);
+      }
+      throw err;
+    },
+  )
+  .then(
+    (code) => process.exit(code),
+    (err) => {
+      console.error(`git-cityscape: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    },
+  );
