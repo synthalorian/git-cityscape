@@ -1,13 +1,29 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import type { Server } from 'node:http';
 import { devNull, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { intFlag, parseArgs } from '../src/cli/args';
 import { main } from '../src/cli/index';
+import { openBrowser, serveHistory } from '../src/cli/serve';
 import { Replayer } from '../src/core/replay';
 import { isHistory, type History } from '../src/core/types';
 import { gitTestEnv } from './git-env';
+
+const serveRefs = vi.hoisted(() => ({
+  realServe: undefined as unknown as typeof import('../src/cli/serve').serveHistory,
+}));
+
+vi.mock('../src/cli/serve', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/cli/serve')>();
+  serveRefs.realServe = actual.serveHistory;
+  return {
+    ...actual,
+    serveHistory: vi.fn(actual.serveHistory),
+    openBrowser: vi.fn(() => {}),
+  };
+});
 
 function captureIo() {
   let out = '';
@@ -212,4 +228,107 @@ describe('main(argv) command dispatch and IO', () => {
     await expect(main(['extract', repoDir, '-o', '-', '-q', '--rev', 'HEAD~2..HEAD'])).rejects.toThrow(/single revision/);
     expect(existsSync(outPath)).toBe(true);
   });
+
+  it('serve command extracts, listens, logs url, opens browser with --open and serves history', async () => {
+    const webRoot = join(base, 'serve-web');
+    mkdirSync(webRoot, { recursive: true });
+    writeFileSync(join(webRoot, 'index.html'), '<html>serve-ok</html>');
+
+    const serveMock = vi.mocked(serveHistory);
+    const openMock = vi.mocked(openBrowser);
+    serveMock.mockClear();
+    openMock.mockClear();
+    openMock.mockImplementation(() => {});
+
+    const first = await runServeCommand(repoDir, ['--port', '0', '--web-root', webRoot, '--host', '127.0.0.1', '--open', '-q']);
+    try {
+      const { server, url } = first.info;
+      expect(new URL(url).port).not.toBe('0');
+      expect(first.logs[0]).toBe(`git-cityscape serving ${basename(repoDir)} at ${url}`);
+      expect(first.logs[1]).toBe('Press Ctrl+C to stop.');
+      expect(openMock).toHaveBeenCalledTimes(1);
+      expect(openMock).toHaveBeenCalledWith(url);
+      expect(serveMock.mock.calls[0][1]).toEqual({ port: 0, host: '127.0.0.1', webRoot });
+
+      const page = await fetch(url);
+      expect(page.status).toBe(200);
+      expect(await page.text()).toBe('<html>serve-ok</html>');
+      const served = (await (await fetch(new URL('/history.json', url))).json()) as History;
+      expect(isHistory(served)).toBe(true);
+      expect(served.repo).toBe(basename(repoDir));
+      expect(served.commits.map((c) => c[2])).toEqual(['c1', 'c2', 'c3', 'c4']);
+      expect(server.listening).toBe(true);
+      expect(first.settled()).toBe(false);
+    } finally {
+      await first.close();
+    }
+
+    serveMock.mockClear();
+    openMock.mockClear();
+    const second = await runServeCommand(repoDir, ['--port', '0', '--web-root', webRoot, '-q']);
+    try {
+      expect(openMock).not.toHaveBeenCalled();
+      expect(new URL(second.info.url).hostname).toBe('localhost');
+      expect((await (await fetch(new URL('/history.json', second.info.url))).json()).commits).toHaveLength(4);
+    } finally {
+      await second.close();
+    }
+
+    serveMock.mockImplementation(serveRefs.realServe);
+    serveMock.mockClear();
+    const plainDir = join(base, 'serve-missing-index');
+    mkdirSync(plainDir, { recursive: true });
+    await expect(main(['serve', repoDir, '--web-root', plainDir, '-q'])).rejects.toThrow(/Web app not found/);
+    expect(serveMock).toHaveBeenCalledTimes(1);
+
+    serveMock.mockClear();
+    await expect(main(['serve', repoDir, '--port', 'abc', '--web-root', webRoot, '-q'])).rejects.toThrow(
+      '--port expects a non-negative integer',
+    );
+    expect(serveMock).not.toHaveBeenCalled();
+  }, 30_000);
 });
+
+async function runServeCommand(repoDir: string, extraArgs: string[]) {
+  const logs: string[] = [];
+  const stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  const logSpy = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+    logs.push(args.map(String).join(' '));
+  });
+
+  let settled = false;
+  let resolveServed!: (info: { server: Server; url: string }) => void;
+  const servedPromise = new Promise<{ server: Server; url: string }>((r) => {
+    resolveServed = r;
+  });
+
+  vi.mocked(serveHistory).mockImplementation(async (h, o) => {
+    const info = await serveRefs.realServe(h, o);
+    resolveServed(info);
+    return info;
+  });
+
+  const pending = main(['serve', repoDir, ...extraArgs]);
+  void pending.then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    },
+  );
+
+  const info = await servedPromise;
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+
+  const close = async () => {
+    info.server.closeAllConnections();
+    await new Promise<void>((ok) => info.server.close(() => ok()));
+    stdoutSpy.mockRestore();
+    stderrSpy.mockRestore();
+    logSpy.mockRestore();
+  };
+
+  return { info, logs, settled: () => settled, close };
+}
