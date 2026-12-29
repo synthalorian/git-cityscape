@@ -67,6 +67,11 @@ describe('parseNumstatLine (text mode)', () => {
     expect(unquotePath('normal.txt')).toBe('normal.txt');
   });
 
+  it('preserves astral characters in C-style quoted paths', () => {
+    expect(unquotePath('"assets/😀.txt"')).toBe('assets/😀.txt');
+    expect(unquotePath('"😀-caf\\303\\251\\t.txt"')).toBe('😀-café\t.txt');
+  });
+
   it('handles backslash escapes, octal runs and malformed quoting in unquotePath', () => {
     expect(unquotePath('"\\a\\b\\f\\v\\r\\n\\t\\\\\\""')).toBe('\x07\b\f\v\r\n\t\\"');
     expect(unquotePath('"\\101\\102\\103"')).toBe('ABC');

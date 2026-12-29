@@ -75,9 +75,10 @@ export function unquotePath(p: string): string {
   const bytes: number[] = [];
   const enc = new TextEncoder();
   for (let i = 0; i < body.length; i++) {
-    const c = body[i];
+    const c = String.fromCodePoint(body.codePointAt(i)!);
     if (c !== '\\') {
       bytes.push(...enc.encode(c));
+      i += c.length - 1;
       continue;
     }
     const n = body[++i];
