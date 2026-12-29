@@ -125,3 +125,127 @@ describe('layoutCity', () => {
     expect(lot(2).w * lot(2).h).toBeGreaterThan(lot(3).w * lot(3).h);
   });
 });
+
+describe('treemap extra boundaries', () => {
+  it('squarify treats Infinity and -Infinity as empty and handles negative container sides', () => {
+    const r = squarify([Infinity, 5, -Infinity, 0], { x: 3, y: 4, w: 10, h: 20 });
+    expect(r[0]).toEqual({ x: 3, y: 4, w: 0, h: 0 });
+    expect(r[2]).toEqual({ x: 3, y: 4, w: 0, h: 0 });
+    expect(r[3]).toEqual({ x: 3, y: 4, w: 0, h: 0 });
+    expect(r[1].w * r[1].h).toBeCloseTo(200, 6);
+
+    for (const rect of [{ x: 7, y: 9, w: -4, h: 10 }, { x: 7, y: 9, w: 10, h: -2 }]) {
+      const out = squarify([3, 1], rect);
+      expect(out).toEqual([
+        { x: 7, y: 9, w: 0, h: 0 },
+        { x: 7, y: 9, w: 0, h: 0 },
+      ]);
+    }
+  });
+
+  it('squarify gives a single positive value the whole container and zeros at origin', () => {
+    const out = squarify([0, 4, 0, -2], { x: 5, y: 6, w: 40, h: 10 });
+    expect(out[1]).toEqual({ x: 5, y: 6, w: 40, h: 10 });
+    for (const i of [0, 2, 3]) expect(out[i]).toEqual({ x: 5, y: 6, w: 0, h: 0 });
+  });
+
+  it('buildTree merges non-contiguous directories, preserves file indices and skips non-positive weights', () => {
+    const root = buildTree(['src/z.ts', 'lib/x.ts', 'src/a.ts'], [2, 3, 5]);
+    expect(root).toMatchObject({ name: '', path: '', file: -1, weight: 10 });
+    expect(root.children.map((c) => c.name)).toEqual(['src', 'lib']);
+    const srcDir = root.children[0];
+    expect(srcDir.file).toBe(-1);
+    expect(srcDir.weight).toBe(7);
+    expect(srcDir.children.map((c) => c.file)).toEqual([0, 2]);
+    expect(root.children[1]).toMatchObject({ name: 'lib', path: 'lib', weight: 3 });
+    expect(root.children[1].children[0]).toMatchObject({ name: 'x.ts', path: 'lib/x.ts', file: 1, weight: 3 });
+
+    const skipped = buildTree(['a.ts', 'b.ts', 'c.ts', 'd.ts'], [0, -3, Number.NaN]);
+    expect(skipped.children).toEqual([]);
+    expect(skipped.weight).toBe(0);
+  });
+
+  it('buildTree does not collapse a directory whose only child is a file', () => {
+    const root = buildTree(['a/b/c/f.ts', 'a/b/g.ts'], [1, 1]);
+    expect(root.children).toHaveLength(1);
+    const top = root.children[0];
+    expect(top.name).toBe('a/b');
+    expect(top.path).toBe('a/b');
+    expect(top.children.map((c) => c.name).sort()).toEqual(['c', 'g.ts']);
+    const cDir = top.children.find((c) => c.name === 'c')!;
+    expect(cDir.path).toBe('a/b/c');
+    expect(cDir.children).toHaveLength(1);
+
+    const single = buildTree(['src/only.ts'], [4]);
+    expect(single.children).toHaveLength(1);
+    expect(single.children[0]).toMatchObject({ name: 'src', path: 'src', file: -1, weight: 4 });
+    expect(single.children[0].children[0]).toMatchObject({ name: 'only.ts', file: 0, weight: 4 });
+  });
+
+  it('layoutCity tiles the full custom box with zero padding and insets with default padding', () => {
+    const paths = ['r.md', 'src/a.ts', 'src/b.ts', 'src/deep/c.ts', 'lib/d.ts', 'unused.ts'];
+    const weights = [3, 10, 4, 2, 6, 0];
+    const zeroPad = layoutCity(paths, weights, { width: 200, height: 50, padding: 0 });
+    expect(zeroPad.width).toBe(200);
+    expect(zeroPad.height).toBe(50);
+    expect(zeroPad.lots).toHaveLength(paths.length * 4);
+    expect(zeroPad.depths).toHaveLength(paths.length);
+
+    const lot = (f: number): Rect => ({
+      x: zeroPad.lots[f * 4],
+      y: zeroPad.lots[f * 4 + 1],
+      w: zeroPad.lots[f * 4 + 2],
+      h: zeroPad.lots[f * 4 + 3],
+    });
+    const city = { x: 0, y: 0, w: 200, h: 50 };
+    const placed = [0, 1, 2, 3, 4];
+    let areaSum = 0;
+    for (const f of placed) {
+      expect(inside(lot(f), city)).toBe(true);
+      expect(lot(f).w * lot(f).h).toBeGreaterThan(0);
+      areaSum += lot(f).w * lot(f).h;
+    }
+    expect(areaSum).toBeGreaterThan(9999.5);
+    expect(areaSum).toBeLessThanOrEqual(10000.5);
+    for (let i = 0; i < placed.length; i++) {
+      for (let j = i + 1; j < placed.length; j++) expect(overlaps(lot(placed[i]), lot(placed[j]))).toBe(false);
+    }
+    expect(lot(5)).toEqual({ x: 0, y: 0, w: 0, h: 0 });
+    expect(zeroPad.depths[5]).toBe(0);
+
+    const padded = layoutCity(paths, weights, { width: 200, height: 50 });
+    let paddedArea = 0;
+    for (const f of placed) paddedArea += padded.lots[f * 4 + 2] * padded.lots[f * 4 + 3];
+    expect(paddedArea).toBeGreaterThan(0);
+    expect(paddedArea).toBeLessThan(areaSum - 10);
+  });
+
+  it('layoutCity keeps non-negative finite lots on tiny boxes with aggressive padding and clamps depths to 255', () => {
+    const tiny = layoutCity(['a/b/c/d.ts', 'a/b/e.ts'], [1, 1], {
+      width: 0.4,
+      height: 0.4,
+      padding: 0.5,
+      maxPadding: 50,
+    });
+    for (let f = 0; f < 2; f++) {
+      const o = f * 4;
+      for (let k = 0; k < 4; k++) expect(Number.isFinite(tiny.lots[o + k])).toBe(true);
+      expect(tiny.lots[o + 2]).toBeGreaterThanOrEqual(0);
+      expect(tiny.lots[o + 3]).toBeGreaterThanOrEqual(0);
+    }
+
+    const deepPaths: string[] = [];
+    let prefix = '';
+    for (let d = 1; d <= 260; d++) {
+      prefix = prefix ? `${prefix}/d${d}` : `d${d}`;
+      deepPaths.push(`${prefix}/leaf${d}.txt`);
+    }
+    const deep = layoutCity(deepPaths, deepPaths.map(() => 1));
+    expect(deep.districts).toHaveLength(260);
+    expect(deep.depths).toBeInstanceOf(Uint8Array);
+    expect(deep.depths[0]).toBe(1);
+    expect(deep.depths[254]).toBe(255);
+    expect(deep.depths[255]).toBe(255);
+    expect(deep.depths[259]).toBe(255);
+  });
+});
