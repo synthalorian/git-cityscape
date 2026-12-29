@@ -41,6 +41,7 @@ function changeError(ch: unknown, nFiles: number): string | null {
   if (!isInt(added) || !isInt(deleted)) return 'line counts must be integers';
   const binary = added === BINARY && deleted === BINARY;
   if (!binary && (added < 0 || deleted < 0)) return 'line counts must be >= 0 (or both -1 for binary)';
+  if (!binary && (added > 0x7fffffff || deleted > 0x7fffffff)) return 'line counts must fit in a signed 32-bit integer';
   if (ch.length === 4) {
     if (!isInt(from) || from < REWRITTEN || from >= nFiles) return `rename source ${String(from)} out of range`;
     if (from === REWRITTEN && binary) return 'rewritten file must have a line count';
@@ -64,7 +65,9 @@ export function historyError(value: unknown): string | null {
     const bad = (why: string) => `commit ${i}: ${why}`;
     if (!Array.isArray(c) || c.length !== 5) return bad('not a 5-element array');
     const [ts, author, msg, hash, changes] = c as unknown[];
-    if (typeof ts !== 'number' || !Number.isFinite(ts)) return bad('timestamp must be a finite number');
+    if (typeof ts !== 'number' || !Number.isFinite(ts) || Math.abs(ts * 1000) > 8.64e15) {
+      return bad('timestamp must be a finite number within Date range');
+    }
     if (!isInt(author) || author < 0 || author >= nAuthors) return bad(`author index ${String(author)} out of range`);
     if (typeof msg !== 'string' || typeof hash !== 'string') return bad('message and hash must be strings');
     if (!Array.isArray(changes)) return bad('changes must be an array');

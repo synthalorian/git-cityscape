@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { History } from '../src/core/types';
-import { CITY_SIZE, CityModel, extOf, hexToRgb, MAX_HEIGHT, MIN_HEIGHT } from '../web/src/model';
+import { CITY_SIZE, CityModel, extOf, fmtDate, hexToRgb, MAX_HEIGHT, MIN_HEIGHT } from '../web/src/model';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -59,6 +59,41 @@ describe('CityModel', () => {
     expect(lots[1 * 4 + 2] * lots[1 * 4 + 3]).toBeGreaterThan(0);
     m.seek(0);
     expect(m.height(m.replayer.lines[1])).toBe(MIN_HEIGHT);
+  });
+
+  it('formats commit dates with consistent local date/time and never throws on extreme values', () => {
+    const prevTz = process.env.TZ;
+    try {
+      process.env.TZ = 'America/New_York';
+      const ts = Date.UTC(2024, 0, 1, 2, 30, 0) / 1000; // 2024-01-01 02:30 UTC = 2023-12-31 21:30 in New York
+      const d = new Date(ts * 1000);
+      if (d.getTimezoneOffset() === 300) {
+        expect(fmtDate(ts, true)).toBe('2023-12-31 21:30');
+        expect(fmtDate(ts, false)).toBe('2023-12-31');
+      }
+
+      process.env.TZ = 'Pacific/Kiritimati'; // UTC+14
+      if (new Date(ts * 1000).getTimezoneOffset() === -840) {
+        expect(fmtDate(ts, true)).toBe('2024-01-01 16:30');
+        expect(fmtDate(ts, false)).toBe('2024-01-01');
+      }
+
+      // Compare against local getters for arbitrary timestamps regardless of host timezone.
+      const sample = 1704153600;
+      const local = new Date(sample * 1000);
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const expectedLocal = `${local.getFullYear()}-${pad(local.getMonth() + 1)}-${pad(local.getDate())} ${pad(local.getHours())}:${pad(local.getMinutes())}`;
+      expect(fmtDate(sample, true)).toBe(expectedLocal);
+
+      for (const bad of [Number.NaN, Infinity, -Infinity, 1e20, -1e20, 8.64e13]) {
+        expect(() => fmtDate(bad, true)).not.toThrow();
+        expect(() => fmtDate(bad, false)).not.toThrow();
+      }
+      expect(d.getUTCHours()).toBe(2);
+    } finally {
+      if (prevTz === undefined) delete process.env.TZ;
+      else process.env.TZ = prevTz;
+    }
   });
 
   it('derives extensions from basenames without treating trailing dots or dotfiles as extensions', () => {

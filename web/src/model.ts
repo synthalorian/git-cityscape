@@ -30,6 +30,16 @@ export function extOf(path: string): string {
   return base.slice(dot + 1).toLowerCase();
 }
 
+export function fmtDate(ts: number, withTime = true): string {
+  const d = new Date(ts * 1000);
+  if (!Number.isFinite(d.getTime())) return '—';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const y = d.getFullYear();
+  const ys = y >= 0 && y < 10000 ? String(y).padStart(4, '0') : String(y);
+  const date = `${ys}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  return withTime ? `${date} ${pad(d.getHours())}:${pad(d.getMinutes())}` : date;
+}
+
 function hashString(s: string): number {
   let h = 2166136261;
   for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);

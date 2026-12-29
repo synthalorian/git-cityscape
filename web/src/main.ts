@@ -1,7 +1,7 @@
 import './style.css';
 import { historyError, type History } from '../../src/core/types';
 import { City3D } from './city3d';
-import { CityModel, type ColorMode, type HeightMode } from './model';
+import { CityModel, fmtDate, type ColorMode, type HeightMode } from './model';
 import { Treemap2D } from './treemap2d';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -78,12 +78,6 @@ function esc(s: string): string {
 
 function fmt(n: number): string {
   return n.toLocaleString('en-US');
-}
-
-function fmtDate(ts: number, withTime = true): string {
-  const d = new Date(ts * 1000);
-  const date = d.toISOString().slice(0, 10);
-  return withTime ? `${date} ${d.toTimeString().slice(0, 5)}` : date;
 }
 
 function dot(color: string): string {
