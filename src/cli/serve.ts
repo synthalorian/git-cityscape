@@ -31,6 +31,19 @@ export interface ServeOptions {
   webRoot?: string;
 }
 
+function acceptsGzip(header: string | string[] | undefined): boolean {
+  const value = Array.isArray(header) ? header.join(',') : header ?? '';
+  for (const part of value.split(',')) {
+    const [token, ...params] = part.split(';');
+    if (token.trim().toLowerCase() !== 'gzip') continue;
+    const q = params.map((p) => p.trim()).find((p) => /^q=/i.test(p));
+    if (q === undefined) return true;
+    const qv = Number(q.slice(2).trim());
+    if (Number.isFinite(qv) && qv > 0) return true;
+  }
+  return false;
+}
+
 export async function serveHistory(history: History, opts: ServeOptions = {}): Promise<{ server: Server; url: string }> {
   const given = resolve(opts.webRoot ?? defaultWebRoot());
   if (!existsSync(join(given, 'index.html'))) {
@@ -46,16 +59,22 @@ export async function serveHistory(history: History, opts: ServeOptions = {}): P
     try {
       const url = new URL(req.url ?? '/', 'http://localhost');
       if (url.pathname === '/history.json') {
-        const acceptsGzip = /\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''));
+        const gzip = acceptsGzip(req.headers['accept-encoding']);
         res.writeHead(200, {
           'content-type': MIME['.json'],
           'cache-control': 'no-store',
-          ...(acceptsGzip ? { 'content-encoding': 'gzip' } : {}),
+          ...(gzip ? { 'content-encoding': 'gzip' } : {}),
         });
-        res.end(acceptsGzip ? gz : json);
+        res.end(gzip ? gz : json);
         return;
       }
-      let rel = decodeURIComponent(url.pathname);
+      let rel: string;
+      try {
+        rel = decodeURIComponent(url.pathname);
+      } catch {
+        res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' }).end('Bad request');
+        return;
+      }
       if (rel.endsWith('/')) rel += 'index.html';
       const requested = normalize(join(root, rel));
       if (!inside(requested)) {
@@ -85,8 +104,11 @@ export async function serveHistory(history: History, opts: ServeOptions = {}): P
     server.once('error', fail);
     server.listen(port, host, () => ok());
   });
-  const shownHost = host === '0.0.0.0' || host === '127.0.0.1' ? 'localhost' : host;
-  return { server, url: `http://${shownHost}:${port}/?data=history.json` };
+  const addr = server.address();
+  const boundPort = addr && typeof addr === 'object' ? addr.port : port;
+  const shownHost =
+    host === '0.0.0.0' || host === '127.0.0.1' || host === '::' ? 'localhost' : host.includes(':') ? `[${host}]` : host;
+  return { server, url: `http://${shownHost}:${boundPort}/?data=history.json` };
 }
 
 export function openBrowser(url: string): void {
