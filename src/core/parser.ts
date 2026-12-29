@@ -329,7 +329,9 @@ export class HistoryBuilder {
     for (const e of c.entries) {
       const idx = this.file(e.path);
       if (e.from !== undefined && e.from !== e.path) {
-        changes.push([idx, e.added, e.deleted, this.file(e.from)]);
+        // Binary-to-text renames carry absolute line counts in `lines`; replay starts from 0
+        // for binary sources, so emitting the count as `added` replaces content on move.
+        changes.push(e.lines !== undefined ? [idx, e.lines, 0, this.file(e.from)] : [idx, e.added, e.deleted, this.file(e.from)]);
       } else if (deleted.has(e.path)) {
         changes.push([idx, e.added, e.deleted, DELETED]);
       } else if (e.lines !== undefined) {

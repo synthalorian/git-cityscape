@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { generateDemoHistory } from '../src/core/demo';
+import { HistoryBuilder } from '../src/core/parser';
 import { Replayer } from '../src/core/replay';
-import { BINARY_LINES, type CommitTuple, type History } from '../src/core/types';
+import { BINARY_LINES, isHistory, type CommitTuple, type History } from '../src/core/types';
 
 function hist(files: string[], commits: CommitTuple[], authors = ['a', 'b']): History {
   return { version: 1, repo: 't', generatedAt: '', authors, files, commits };
@@ -187,6 +188,37 @@ describe('Replayer', () => {
         expect(Array.from(r.exists)).toEqual(Array.from(linear.exists));
       }
     }
+  });
+
+  it('applies binary-to-text renames emitted as absolute line counts on rename', () => {
+    const b = new HistoryBuilder({ repo: 't' });
+    b.add({
+      hash: '1'.repeat(40),
+      ts: 1,
+      authorName: 'a',
+      authorEmail: 'a@x',
+      subject: 'add',
+      deleted: [],
+      entries: [{ added: -1, deleted: -1, path: 'old.bin' }],
+    });
+    b.add({
+      hash: '2'.repeat(40),
+      ts: 2,
+      authorName: 'a',
+      authorEmail: 'a@x',
+      subject: 'mv+text',
+      deleted: [],
+      entries: [{ added: -1, deleted: -1, path: 'new.txt', from: 'old.bin', lines: 12 }],
+    });
+    const h = b.build();
+    expect(isHistory(h)).toBe(true);
+    const r = new Replayer(h);
+    r.seek(1);
+    expect(r.exists[0]).toBe(0);
+    expect(r.binary[1]).toBe(0);
+    expect(r.lines[1]).toBe(12);
+    expect(r.totals()).toEqual({ files: 1, lines: 12 });
+    expect(r.historyOf(1)).toEqual([0, 1]);
   });
 
   it('follows chained renames across reused paths without crossing incarnations', () => {

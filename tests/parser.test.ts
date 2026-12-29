@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -415,6 +415,94 @@ describe('extractHistory edge cases', () => {
     expect(r.lines[h.files.indexOf(odd)]).toBe(2);
     expect(r.exists[h.files.indexOf('x.txt')]).toBe(1);
     expect(r.lines[h.files.indexOf('x.txt')]).toBe(0);
+  });
+
+  it('records binary-to-text renames with text line counts while keeping binary renames binary', async () => {
+    const { dir, git } = repo();
+    const binaryBody = Buffer.from('l1\n'.repeat(100), 'utf8');
+    writeFileSync(join(dir, 'convert.bin'), Buffer.concat([Buffer.from([0]), binaryBody]));
+    writeFileSync(join(dir, 'keep.bin'), Buffer.from([0, 7, 8, 0, 9]));
+    git('add', '-A');
+    git('commit', '-qm', 'add binaries');
+
+    git('mv', 'convert.bin', 'converted.txt');
+    writeFileSync(join(dir, 'converted.txt'), binaryBody);
+    git('mv', 'keep.bin', 'moved.bin');
+    git('add', '-A');
+    git('commit', '-qm', 'rename binaries');
+
+    const rawShow = git('show', '--numstat', '-z', '--format=', 'HEAD');
+    expect(parseZNumstat(rawShow).find((e) => e.path === 'converted.txt')).toMatchObject({ added: -1, from: 'convert.bin' });
+
+    const h = await extractHistory(dir);
+    const r = new Replayer(h);
+    r.seek(h.commits.length - 1);
+    const to = h.files.indexOf('converted.txt');
+    const moved = h.files.indexOf('moved.bin');
+    expect(h.files[h.commits[1][4].find((c) => c[0] === to)![3]!]).toBe('convert.bin');
+    expect(r.exists[to]).toBe(1);
+    expect(r.binary[to]).toBe(0);
+    expect(r.lines[to]).toBe(100);
+    expect(r.exists[h.files.indexOf('convert.bin')]).toBe(0);
+    expect(r.exists[moved]).toBe(1);
+    expect(r.binary[moved]).toBe(1);
+    expect(r.totals()).toEqual({ files: 2, lines: 100 });
+  });
+
+  it.skipIf(process.platform === 'win32')('resolves binary-to-symlink type changes to text symlink lengths', async () => {
+    const { dir, git } = repo();
+    writeFileSync(join(dir, 'thing'), Buffer.from([0, 1, 2, 0, 255]));
+    git('add', '-A');
+    git('commit', '-qm', 'add binary file');
+
+    rmSync(join(dir, 'thing'));
+    symlinkSync('target-name', join(dir, 'thing'));
+    git('add', '-A');
+    git('commit', '-qm', 'turn binary into symlink');
+
+    const rawShow = git('show', '--numstat', '-z', '--format=', 'HEAD');
+    expect(parseZNumstat(rawShow)).toEqual([{ added: -1, deleted: -1, path: 'thing' }]);
+
+    const h = await extractHistory(dir);
+    const r = new Replayer(h);
+    r.seek(1);
+    const f = h.files.indexOf('thing');
+    expect(r.exists[f]).toBe(1);
+    expect(r.binary[f]).toBe(0);
+    expect(r.lines[f]).toBe(1);
+    expect(r.totals()).toEqual({ files: 1, lines: 1 });
+  });
+
+  it('builds a complete baseline tree for windows starting after the root', async () => {
+    const { dir, git } = repo();
+    writeFileSync(join(dir, 'a.txt'), '1\n2\n');
+    writeFileSync(join(dir, 'b.bin'), Buffer.from([0, 3, 4]));
+    git('add', '-A');
+    git('commit', '-qm', 'c1');
+    writeFileSync(join(dir, 'a.txt'), '1\n2\n3\n');
+    mkdirSync(join(dir, 'sub'));
+    writeFileSync(join(dir, 'sub/c.md'), '# hi\n');
+    git('add', '-A');
+    git('commit', '-qm', 'c2');
+    writeFileSync(join(dir, 'a.txt'), '1\n');
+    git('add', '-A');
+    git('commit', '-qm', 'c3');
+
+    const parent = git('rev-parse', 'HEAD~1').trim();
+    const h = await extractHistory(dir, { maxCommits: 1 });
+    expect(h.baseline).toBe(true);
+    expect(h.commits).toHaveLength(2);
+    expect(h.commits[0][3]).toBe(parent.slice(0, 10));
+
+    const r = new Replayer(h);
+    r.seek(0);
+    const a = h.files.indexOf('a.txt');
+    const b = h.files.indexOf('b.bin');
+    const c = h.files.indexOf('sub/c.md');
+    expect([r.exists[a], r.lines[a], r.exists[b], r.binary[b], r.exists[c], r.lines[c]]).toEqual([1, 3, 1, 1, 1, 1]);
+    r.seek(1);
+    expect(r.lines[a]).toBe(1);
+    expect(r.totals()).toEqual({ files: 3, lines: 2 });
   });
 
   it('cancels running git processes through the abort signal', async () => {

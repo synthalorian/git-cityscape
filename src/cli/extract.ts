@@ -139,7 +139,7 @@ async function streamLog(repoDir: string, rev: string, opts: ExtractOptions): Pr
 async function baselineCommit(repoDir: string, oldest: RawCommit, opts: GitOptions): Promise<RawCommit | null> {
   const parent = await verifyCommit(repoDir, `${oldest.hash}^1`, opts);
   if (!parent) return null;
-  const emptyTree = (await runGit(repoDir, ['hash-object', '-t', 'tree', '/dev/null'], opts)).trim();
+  const emptyTree = (await runGit(repoDir, ['mktree'], opts)).trim();
   const out = await runGit(
     repoDir,
     ['-c', 'core.quotepath=off', 'diff', '--no-color', '--no-ext-diff', '--numstat', '-z', '--no-renames', emptyTree, parent, '--'],
@@ -224,7 +224,9 @@ export async function inspectBlobs(repoDir: string, oids: string[], opts: GitOpt
 /**
  * Git reports a binary numstat whenever either side of a change is binary, so a binary file that
  * becomes text carries no line counts. For changes whose previous version git also reported as
- * binary, look at the new blob and record its absolute line count when it is text.
+ * binary, look at the new blob and record its absolute line count when it is text. Renames and
+ * non-gitlink modes (such as symlinks) also qualify; only submodule commit entries (160000) are
+ * excluded because their object is not a blob.
  */
 async function resolveBinaryTransitions(repoDir: string, commits: RawCommit[], opts: GitOptions): Promise<void> {
   const reportedBinary = new Map<string, boolean>();
@@ -237,7 +239,7 @@ async function resolveBinaryTransitions(repoDir: string, commits: RawCommit[], o
       const wasBinary = reportedBinary.get(e.from ?? e.path) ?? false;
       if (e.from !== undefined) reportedBinary.delete(e.from);
       const r = dst.get(e.path);
-      if (isBinary && wasBinary && e.from === undefined && r && !deleted.has(e.path) && r.dstMode.startsWith('100')) {
+      if (isBinary && wasBinary && r && !deleted.has(e.path) && r.dstMode !== '160000') {
         candidates.push({ entry: e, blob: r.dstBlob });
       }
       reportedBinary.set(e.path, isBinary);
@@ -248,7 +250,10 @@ async function resolveBinaryTransitions(repoDir: string, commits: RawCommit[], o
   const info = await inspectBlobs(repoDir, [...new Set(candidates.map((c) => c.blob))], opts);
   for (const { entry, blob } of candidates) {
     const lines = info.get(blob);
-    if (lines !== undefined && lines !== null) entry.lines = lines;
+    if (lines !== undefined && lines !== null) {
+      entry.lines = lines;
+      reportedBinary.set(entry.path, false);
+    }
   }
 }
 
