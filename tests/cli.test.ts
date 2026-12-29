@@ -1,0 +1,239 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { intFlag, parseArgs } from '../src/cli/args';
+import { assertSingleRevision, extractHistory, inspectBlobs, logArgs, runGit } from '../src/cli/extract';
+import { isRemoteSpec, repoNameFromSpec, withRepo } from '../src/cli/repo';
+import { Replayer } from '../src/core/replay';
+import { isHistory } from '../src/core/types';
+
+describe('parseArgs and intFlag', () => {
+  it('parses positionals, aliases, --flag=value and -- termination', () => {
+    const a = parseArgs(['extract', '/tmp/some repo', '-o', 'out.json', '--max-commits=50', '-q', '--pretty']);
+    expect(a.positional).toEqual(['extract', '/tmp/some repo']);
+    expect(a.flags.get('output')).toBe('out.json');
+    expect(a.flags.get('max-commits')).toBe('50');
+    expect(a.flags.get('quiet')).toBe(true);
+    expect(a.flags.get('pretty')).toBe(true);
+
+    const b = parseArgs(['serve', '--', '--port', '-x']);
+    expect(b.positional).toEqual(['serve', '--port', '-x']);
+    expect(b.flags.size).toBe(0);
+
+    const dash = parseArgs(['extract', 'src', '-o', '-', '-']);
+    expect(dash.flags.get('output')).toBe('-');
+    expect(dash.positional).toEqual(['extract', 'src', '-']);
+  });
+
+  it('maps short aliases and applies last flag value', () => {
+    const a = parseArgs(['serve', '-p', '3000', '--port=4000', '-h', '-v']);
+    expect(a.flags.get('port')).toBe('4000');
+    expect(a.flags.has('p')).toBe(false);
+    expect(a.flags.get('help')).toBe(true);
+    expect(a.flags.get('version')).toBe(true);
+  });
+
+  it('throws when a value-taking flag lacks a value', () => {
+    expect(() => parseArgs(['extract', '.', '-o'])).toThrow('Missing value for --output');
+    expect(() => parseArgs(['--rev'])).toThrow('Missing value for --rev');
+  });
+
+  it('accepts only non-negative safe decimal integers in intFlag', () => {
+    expect(intFlag(parseArgs([]), 'port')).toBeUndefined();
+    expect(intFlag(parseArgs(['--port', '0']), 'port')).toBe(0);
+    expect(intFlag(parseArgs(['--port', '4173']), 'port')).toBe(4173);
+    expect(intFlag(parseArgs(['--port', ' 80 ']), 'port')).toBe(80);
+    for (const bad of ['-1', '1.5', '12abc', '0x10', '1e3', '', 'NaN', '9007199254740993']) {
+      expect(() => intFlag(parseArgs(['--port', bad]), 'port')).toThrow('--port expects a non-negative integer');
+    }
+  });
+});
+
+describe('revision and git log argument guards', () => {
+  it('accepts single revisions and rejects ranges, negations, sets and options', () => {
+    for (const rev of ['HEAD', 'main', 'v1.2.3', 'HEAD~2', 'HEAD^', 'HEAD^2', 'HEAD@{1}', 'a'.repeat(40)]) {
+      expect(() => assertSingleRevision(rev)).not.toThrow();
+    }
+    for (const rev of ['', '-n5', '--all', '^HEAD', 'HEAD~2..HEAD', 'HEAD...other', 'HEAD^!', 'HEAD^@', 'HEAD^-']) {
+      expect(() => assertSingleRevision(rev)).toThrow(/single revision/);
+    }
+  });
+
+  it('builds bounded first-parent log args including --max-count=0', () => {
+    const base = logArgs('abc123');
+    expect(base).not.toContain('--max-count=0');
+    expect(base.some((a) => a.startsWith('--max-count'))).toBe(false);
+    expect(base.slice(-2)).toEqual(['abc123', '--']);
+    for (const flag of ['-z', '-M', '--first-parent', '--diff-merges=first-parent', 'core.quotepath=off']) {
+      expect(base).toContain(flag);
+    }
+    expect(logArgs('abc123', 0)).toContain('--max-count=0');
+    expect(logArgs('abc123', 25)).toContain('--max-count=25');
+    expect(logArgs('abc123', -3).some((a) => a.startsWith('--max-count'))).toBe(false);
+    expect(logArgs('abc123', Number.NaN).some((a) => a.startsWith('--max-count'))).toBe(false);
+  });
+});
+
+describe('remote spec and repo name helpers', () => {
+  let localDir: string;
+  beforeAll(() => {
+    localDir = mkdtempSync(join(tmpdir(), 'cityscape-local-'));
+  });
+  afterAll(() => rmSync(localDir, { recursive: true, force: true }));
+
+  it('detects remote URLs and scp-style specs, preferring existing local paths', () => {
+    expect(isRemoteSpec(localDir)).toBe(false);
+    expect(isRemoteSpec('./relative/missing')).toBe(false);
+    expect(isRemoteSpec('/tmp/missing:dir/repo')).toBe(false);
+    for (const spec of [
+      'https://example.com/org/repo.git',
+      'HTTP://example.com/org/repo',
+      'git://example.com/repo.git',
+      'ssh://git@example.com/org/repo.git',
+      'file:///tmp/nonexistent-cityscape/repo',
+      'git@github.com:org/repo.git',
+      'user.name@host.example:path/repo',
+    ]) {
+      expect(isRemoteSpec(spec)).toBe(true);
+    }
+  });
+
+  it('extracts clean repository names from URLs and paths', () => {
+    expect(repoNameFromSpec('https://github.com/org/repo.git')).toBe('repo');
+    expect(repoNameFromSpec('https://github.com/org/repo.git/')).toBe('repo');
+    expect(repoNameFromSpec('https://github.com/org/repo.git?ref=main#frag')).toBe('repo');
+    expect(repoNameFromSpec('git@github.com:org/repo.git')).toBe('repo');
+    expect(repoNameFromSpec('file:///tmp/dir/my.repo.git///')).toBe('my.repo');
+    expect(repoNameFromSpec('git@host:')).toBe('repository');
+  });
+});
+
+describe('withRepo and extraction boundaries', () => {
+  let base: string;
+  let repoDir: string;
+  const env = {
+    ...process.env,
+    GIT_AUTHOR_DATE: '2024-01-01T00:00:00Z',
+    GIT_COMMITTER_DATE: '2024-01-01T00:00:00Z',
+  };
+
+  function git(cwd: string, ...args: string[]): string {
+    return execFileSync('git', args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] }).toString();
+  }
+
+  beforeAll(() => {
+    base = mkdtempSync(join(tmpdir(), 'cityscape-cli-'));
+    repoDir = join(base, 'proj');
+    mkdirSync(join(repoDir, 'sub'), { recursive: true });
+    git(repoDir, 'init', '-q', '-b', 'main');
+    git(repoDir, 'config', 'user.name', 'Tess Ter');
+    git(repoDir, 'config', 'user.email', 'tess@example.com');
+    git(repoDir, 'config', 'commit.gpgsign', 'false');
+    for (let i = 1; i <= 4; i++) {
+      writeFileSync(join(repoDir, 'a.txt'), Array.from({ length: i * 2 }, (_, k) => `l${k}`).join('\n') + '\n');
+      git(repoDir, 'add', 'a.txt');
+      git(repoDir, 'commit', '-qm', `c${i}`);
+      if (i === 2) git(repoDir, 'tag', '-a', '-m', 'release two', 'v2');
+    }
+  });
+
+  afterAll(() => rmSync(base, { recursive: true, force: true }));
+
+  it('opens subdirectories with the top-level repo name and cleans up signal listeners', async () => {
+    const sigint = process.listenerCount('SIGINT');
+    const sigterm = process.listenerCount('SIGTERM');
+    const sub = join(repoDir, 'sub');
+    const result = await withRepo(sub, { quiet: true }, async (dir, name, signal) => {
+      expect(dir).toBe(resolve(sub));
+      expect(name).toBe('proj');
+      expect(signal.aborted).toBe(false);
+      return runGit(dir, ['rev-parse', '--is-inside-work-tree']);
+    });
+    expect(result.trim()).toBe('true');
+
+    await expect(
+      withRepo(sub, { quiet: true }, async () => {
+        throw new Error('callback boom');
+      }),
+    ).rejects.toThrow('callback boom');
+    expect(process.listenerCount('SIGINT')).toBe(sigint);
+    expect(process.listenerCount('SIGTERM')).toBe(sigterm);
+  });
+
+  it('handles bare repositories and rejects missing or non-git paths', async () => {
+    const bare = join(base, 'bareproj.git');
+    git(base, 'init', '-q', '--bare', bare);
+    const name = await withRepo(bare, { quiet: true }, async (dir) => {
+      const out = await runGit(dir, ['rev-parse', '--is-bare-repository']);
+      return `${basename(dir)}:${out.trim()}`;
+    });
+    expect(name).toBe('bareproj.git:true');
+
+    const plain = join(base, 'not-a-repo');
+    mkdirSync(plain);
+    await expect(withRepo(join(base, 'missing-dir'), { quiet: true }, async () => 1)).rejects.toThrow(/Path not found/);
+    await expect(withRepo(plain, { quiet: true }, async () => 1)).rejects.toThrow(/Not a git repository/);
+    await expect(withRepo(repoDir, { quiet: true, rev: 'HEAD..other' }, async () => 1)).rejects.toThrow(/single revision/);
+  });
+
+  it('honors maxCommits of 0 and oversized windows and resolves annotated tags', async () => {
+    const zero = await extractHistory(repoDir, { maxCommits: 0 });
+    expect(isHistory(zero)).toBe(true);
+    expect(zero.commits).toEqual([]);
+    expect(zero.files).toEqual([]);
+    expect(zero.baseline).toBeFalsy();
+
+    const all = await extractHistory(repoDir, { maxCommits: 1000 });
+    expect(all.baseline).toBeUndefined();
+    expect(all.commits.map((c) => c[2])).toEqual(['c1', 'c2', 'c3', 'c4']);
+
+    const tag = await extractHistory(repoDir, { rev: 'v2' });
+    expect(tag.commits.map((c) => c[2])).toEqual(['c1', 'c2']);
+    await expect(extractHistory(repoDir, { rev: 'HEAD^!' })).rejects.toThrow(/single revision/);
+  });
+
+  it('extracts shallow histories without baseline and matches full tip line counts', async () => {
+    const shallow = join(base, 'shallow');
+    git(base, 'clone', '-q', '--depth=2', pathToFileURL(repoDir).href, shallow);
+    const h = await extractHistory(shallow);
+    expect(h.baseline).toBeUndefined();
+    expect(h.commits.map((c) => c[2])).toEqual(['c3', 'c4']);
+
+    const full = await extractHistory(repoDir);
+    const rs = new Replayer(h);
+    const rf = new Replayer(full);
+    rs.seek(h.commits.length - 1);
+    rf.seek(full.commits.length - 1);
+    expect(rs.totals()).toEqual(rf.totals());
+    expect(rs.lines[h.files.indexOf('a.txt')]).toBe(8);
+  });
+
+  it('counts lines and detects binary blobs across boundaries in inspectBlobs', async () => {
+    const hashObj = (buf: Buffer): string => {
+      const out = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: repoDir, input: buf, env });
+      return out.toString().trim();
+    };
+    const empty = hashObj(Buffer.from(''));
+    const noNl = hashObj(Buffer.from('a\nb'));
+    const withNl = hashObj(Buffer.from('a\nb\n'));
+    const large = hashObj(Buffer.from('line\n'.repeat(60_000)));
+    const nulAt7999 = hashObj(Buffer.concat([Buffer.from('a'.repeat(7999)), Buffer.from([0, 10])]));
+    const nulAt8000 = hashObj(Buffer.concat([Buffer.from('a'.repeat(8000)), Buffer.from([0, 10])]));
+    const tree = git(repoDir, 'rev-parse', 'HEAD^{tree}').trim();
+    const missing = '1'.repeat(40);
+
+    expect((await inspectBlobs(repoDir, [])).size).toBe(0);
+    const map = await inspectBlobs(repoDir, [empty, noNl, withNl, large, nulAt7999, nulAt8000, tree, missing, empty]);
+    expect(map.get(empty)).toBe(0);
+    expect(map.get(noNl)).toBe(2);
+    expect(map.get(withNl)).toBe(2);
+    expect(map.get(large)).toBe(60_000);
+    expect(map.get(nulAt7999)).toBeNull();
+    expect(map.get(nulAt8000)).toBe(1);
+    expect(map.get(tree)).toBeNull();
+    expect(map.get(missing)).toBeNull();
+  });
+});

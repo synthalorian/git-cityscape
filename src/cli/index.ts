@@ -4,9 +4,12 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { generateDemoHistory } from '../core/demo.js';
 import type { History } from '../core/types.js';
+import { intFlag, parseArgs, type Args } from './args.js';
 import { extractHistory } from './extract.js';
 import { withRepo } from './repo.js';
 import { openBrowser, serveHistory } from './serve.js';
+
+export { parseArgs } from './args.js';
 
 const HELP = `git-cityscape - explore Git history as a neon city
 
@@ -32,54 +35,6 @@ Serve options:
   -h, --help            Show help
   -v, --version         Show version
 `;
-
-interface Args {
-  positional: string[];
-  flags: Map<string, string | true>;
-}
-
-const VALUE_FLAGS = new Set(['output', 'max-commits', 'rev', 'port', 'host', 'web-root', 'commits', 'seed']);
-const ALIASES: Record<string, string> = { o: 'output', p: 'port', q: 'quiet', h: 'help', v: 'version' };
-
-export function parseArgs(argv: string[]): Args {
-  const positional: string[] = [];
-  const flags = new Map<string, string | true>();
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === '--') {
-      positional.push(...argv.slice(i + 1));
-      break;
-    }
-    if (a.startsWith('-') && a !== '-') {
-      let name = a.replace(/^--?/, '');
-      let value: string | undefined;
-      const eq = name.indexOf('=');
-      if (eq >= 0) {
-        value = name.slice(eq + 1);
-        name = name.slice(0, eq);
-      }
-      name = ALIASES[name] ?? name;
-      if (VALUE_FLAGS.has(name)) {
-        value ??= argv[++i];
-        if (value === undefined) throw new Error(`Missing value for --${name}`);
-        flags.set(name, value);
-      } else {
-        flags.set(name, true);
-      }
-    } else {
-      positional.push(a);
-    }
-  }
-  return { positional, flags };
-}
-
-function intFlag(args: Args, name: string): number | undefined {
-  const v = args.flags.get(name);
-  if (v === undefined) return undefined;
-  const n = Number.parseInt(String(v), 10);
-  if (!Number.isFinite(n) || n < 0) throw new Error(`--${name} expects a non-negative integer`);
-  return n;
-}
 
 function version(): string {
   try {

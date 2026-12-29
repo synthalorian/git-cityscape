@@ -113,7 +113,9 @@ export function logArgs(rev: string, maxCommits?: number): string[] {
     '--diff-merges=first-parent',
     `--format=${LOG_FORMAT}`,
   ];
-  if (maxCommits && maxCommits > 0) args.push(`--max-count=${Math.floor(maxCommits)}`);
+  if (maxCommits !== undefined && Number.isFinite(maxCommits) && maxCommits >= 0) {
+    args.push(`--max-count=${Math.floor(maxCommits)}`);
+  }
   args.push(rev, '--');
   return args;
 }
