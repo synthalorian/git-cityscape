@@ -81,6 +81,10 @@ export function unquotePath(p: string): string {
       continue;
     }
     const n = body[++i];
+    if (n === undefined) {
+      bytes.push(0x5c);
+      break;
+    }
     if (n >= '0' && n <= '7') {
       const oct = body.slice(i, i + 3);
       bytes.push(Number.parseInt(oct, 8));
@@ -97,6 +101,15 @@ function normalizeJoined(p: string): string {
   return p.replace(/\/{2,}/g, '/').replace(/^\//, '').replace(/\/$/, '');
 }
 
+/** Index of the closing quote of a C-quoted string starting at s[0] === '"', or -1. */
+function quotedEnd(s: string): number {
+  for (let i = 1; i < s.length; i++) {
+    if (s[i] === '\\') i++;
+    else if (s[i] === '"') return i;
+  }
+  return -1;
+}
+
 /**
  * Expand git's rename notation into `{ from, to }`.
  *   `src/{a => b}/x.ts`  -> src/a/x.ts, src/b/x.ts
@@ -105,13 +118,22 @@ function normalizeJoined(p: string): string {
  * Returns null if the path is not a rename.
  */
 export function expandRenamePath(path: string): { from: string; to: string } | null {
+  if (path.startsWith('"')) {
+    const end = quotedEnd(path);
+    if (end > 0 && path.startsWith(' => ', end + 1)) {
+      return { from: unquotePath(path.slice(0, end + 1)), to: unquotePath(path.slice(end + 5)) };
+    }
+    return null;
+  }
   const brace = /^(.*)\{(.*) => (.*)\}(.*)$/s.exec(path);
   if (brace) {
     const [, pre, a, b, post] = brace;
     return { from: normalizeJoined(pre + a + post), to: normalizeJoined(pre + b + post) };
   }
+  const quotedTo = /^(.*) => ("(?:[^"\\]|\\.)*")$/s.exec(path);
+  if (quotedTo) return { from: unquotePath(quotedTo[1]), to: unquotePath(quotedTo[2]) };
   const idx = path.indexOf(' => ');
-  if (idx >= 0 && path.indexOf(' => ', idx + 1) < 0) {
+  if (idx >= 0) {
     return { from: unquotePath(path.slice(0, idx)), to: unquotePath(path.slice(idx + 4)) };
   }
   return null;
@@ -316,7 +338,7 @@ export class HistoryBuilder {
         changes.push([idx, e.added, e.deleted]);
       }
     }
-    const maxMsg = this.opts.maxMessage ?? 200;
+    const maxMsg = Math.max(1, Math.floor(this.opts.maxMessage ?? 200));
     const subject = c.subject.length > maxMsg ? `${c.subject.slice(0, maxMsg - 1)}…` : c.subject;
     this.commits.push([c.ts, this.author(c.authorName, c.authorEmail), subject, c.hash.slice(0, this.opts.hashLength ?? 10), changes]);
   }

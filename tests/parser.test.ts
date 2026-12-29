@@ -64,6 +64,37 @@ describe('parseNumstatLine (text mode)', () => {
     expect(unquotePath('"caf\\303\\251.md"')).toBe('café.md');
     expect(unquotePath('normal.txt')).toBe('normal.txt');
   });
+
+  it('handles backslash escapes, octal runs and malformed quoting in unquotePath', () => {
+    expect(unquotePath('"\\a\\b\\f\\v\\r\\n\\t\\\\\\""')).toBe('\x07\b\f\v\r\n\t\\"');
+    expect(unquotePath('"\\101\\102\\103"')).toBe('ABC');
+    expect(unquotePath('"unterminated')).toBe('"unterminated');
+    expect(unquotePath('"')).toBe('"');
+    expect(unquotePath('"abc' + '\\"')).toBe('abc' + '\\');
+  });
+
+  it('parses separately quoted rename paths produced by git', () => {
+    expect(parseNumstatLine('0\t0\t"a\\tb.txt" => "c\\td.txt"')).toEqual({
+      added: 0,
+      deleted: 0,
+      from: 'a\tb.txt',
+      path: 'c\td.txt',
+    });
+    expect(parseNumstatLine('0\t0\t"q\\"uote.txt" => other => file.txt')).toEqual({
+      added: 0,
+      deleted: 0,
+      from: 'q"uote.txt',
+      path: 'other => file.txt',
+    });
+    expect(parseNumstatLine('0\t0\tweird => name.txt => "q\\"uote2.txt"')).toEqual({
+      added: 0,
+      deleted: 0,
+      from: 'weird => name.txt',
+      path: 'q"uote2.txt',
+    });
+    expect(parseNumstatLine('4\t1\t"a\\nb.txt"')).toEqual({ added: 4, deleted: 1, path: 'a\nb.txt' });
+    expect(expandRenamePath('"unterminated => "closed"')).toBeNull();
+  });
 });
 
 const Z40 = '0'.repeat(40);
@@ -155,6 +186,44 @@ describe('parseZNumstat', () => {
       { added: -1, deleted: -1, path: 'b.png' },
       { added: 0, deleted: 0, path: 'new', from: 'old' },
     ]);
+  });
+
+  it('skips truncated rename pairs and tolerates leading newlines', () => {
+    expect(parseZNumstat('\n1\t2\ta\0\n0\t0\t\0only-old')).toEqual([{ added: 1, deleted: 2, path: 'a' }]);
+    expect(parseZNumstat('')).toEqual([]);
+  });
+});
+
+describe('stream framing and builder options', () => {
+  it('parses copies, type changes, unterminated final tokens and bad timestamps', () => {
+    const text =
+      `${RS}abc\0not-a-number\0Name\0n@x\0sub\0` +
+      `\n:100644 100644 ${B1} ${B2} C85\0orig.ts\0copy.ts\0` +
+      `:100644 120000 ${B1} ${B2} T\0link\0` +
+      `${RS}def\0${'0'}\0B\0b@x\0no-nul-at-eof\0` +
+      '2\t0\tlast.txt';
+    const commits = parseLog(text);
+    expect(commits).toHaveLength(2);
+    expect(commits[0].ts).toBe(0);
+    expect(commits[0].raw!.map((r) => r.status)).toEqual(['C', 'T']);
+    expect(commits[0].raw![0].from).toBe('orig.ts');
+    expect(commits[0].entries).toEqual([]);
+    expect(commits[1]).toMatchObject({ hash: 'def', ts: 0, subject: 'no-nul-at-eof', entries: [{ added: 2, deleted: 0, path: 'last.txt' }] });
+  });
+
+  it('applies maxMessage and hashLength bounds and handles self-renames and fallback authors', () => {
+    const b = new HistoryBuilder({ maxMessage: 5, hashLength: 7 });
+    b.add({ hash: 'abcdef0123456789', ts: 1, authorName: '  ', authorEmail: '', subject: '123456789', deleted: [], entries: [{ added: 2, deleted: 1, path: 'a', from: 'a' }] });
+    b.add({ hash: 'ffeeddccbbaa', ts: 2, authorName: '', authorEmail: 'e@x', subject: 'short', deleted: [], entries: [] });
+    const h = b.build();
+    expect(h.commits[0]).toEqual([1, 0, '1234…', 'abcdef0', [[0, 2, 1]]]);
+    expect(h.commits[1][2]).toBe('short');
+    expect(h.commits[1][3]).toBe('ffeeddc');
+    expect(h.authors).toEqual(['unknown', 'e@x']);
+
+    const zero = new HistoryBuilder({ maxMessage: 0 });
+    zero.add({ hash: 'abc', ts: 1, authorName: 'A', authorEmail: 'a@x', subject: 'hello', deleted: [], entries: [] });
+    expect(zero.build().commits[0][2]).toBe('…');
   });
 });
 
@@ -356,5 +425,44 @@ describe('extractHistory edge cases', () => {
       return h.commits.map((c) => c[2]);
     });
     expect(subjects).toEqual(['init', 'side work']);
+  });
+
+  it('matches -z ground truth when parsing text numstat for quoted and unicode renames', () => {
+    const { dir, git } = repo();
+    writeFileSync(join(dir, 'a\tb.txt'), 'tab\n');
+    writeFileSync(join(dir, 'q"uote.txt'), 'quote\n');
+    writeFileSync(join(dir, 'café.txt'), 'cafe\n');
+    writeFileSync(join(dir, 'plain.ts'), 'plain\n');
+    writeFileSync(join(dir, 'bare.txt'), 'bare\n');
+    git('add', '-A');
+    git('commit', '-qm', 'init');
+    git('mv', 'a\tb.txt', 'c\td.txt');
+    git('mv', 'q"uote.txt', 'other => file.txt');
+    git('mv', 'café.txt', 'résumé.txt');
+    git('mv', 'plain.ts', 'plain2.ts');
+    git('mv', 'bare.txt', 'target => arrow.txt');
+    git('commit', '-qm', 'renames');
+
+    const z = parseZNumstat(git('show', '--numstat', '-z', '--format=', 'HEAD'));
+    const textEntries = git('show', '--numstat', '--format=', 'HEAD')
+      .split('\n')
+      .filter((l) => l.trim() !== '')
+      .flatMap((line) => {
+        const e = parseNumstatLine(line);
+        return e ? [e] : [];
+      });
+    expect(textEntries).toHaveLength(z.length);
+    const byPath = (a: { path: string }, b: { path: string }) => a.path.localeCompare(b.path);
+    expect(textEntries.map((e) => ({ ...e })).sort(byPath)).toEqual(z.map((e) => ({ ...e })).sort(byPath));
+
+    const h = extractHistory(dir);
+    return h.then((hist) => {
+      const r = new Replayer(hist);
+      r.seek(hist.commits.length - 1);
+      expect(r.lines[hist.files.indexOf('c\td.txt')]).toBe(1);
+      expect(r.lines[hist.files.indexOf('other => file.txt')]).toBe(1);
+      expect(r.lines[hist.files.indexOf('résumé.txt')]).toBe(1);
+      expect(r.lines[hist.files.indexOf('target => arrow.txt')]).toBe(1);
+    });
   });
 });
