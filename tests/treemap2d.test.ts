@@ -79,7 +79,7 @@ function setup(height = 600, width = 800) {
   model.seek(0);
   t.setModel(model);
   t.setVisible(true);
-  return { t, model, canvas, fire, onSelect, onHover, drawFileRects };
+  return { t, model, canvas, container, fire, onSelect, onHover, drawFileRects };
 }
 
 beforeEach(() => {
@@ -115,6 +115,22 @@ describe('Treemap2D pointer lifecycle', () => {
       expect(s.drawFileRects()).toEqual(before);
       expect(s.onHover).toHaveBeenCalled();
     }
+  });
+
+  it('keeps scale positive and never poisons pan with NaN on short viewports', () => {
+    for (const height of [140, 120, 30]) {
+      const s = setup(height);
+      expect((s.t as unknown as { scale(): number }).scale()).toBeGreaterThan(0);
+      s.fire('wheel', { clientX: 300, clientY: 100, deltaY: -120 });
+      expect(s.drawFileRects().every(([x, y, w, h]) => Number.isFinite(x) && Number.isFinite(y) && w >= 0 && h >= 0)).toBe(true);
+    }
+
+    // A wheel event on a 140px-tall viewport must not leave NaN offsets after resizing taller.
+    const s = setup(140);
+    s.fire('wheel', { clientX: 300, clientY: 100, deltaY: 120 });
+    (s.container as unknown as { clientHeight: number }).clientHeight = 600;
+    s.t.resize();
+    expect(s.drawFileRects().every(([x, y, w, h]) => Number.isFinite(x) && Number.isFinite(y) && w >= 0 && h >= 0)).toBe(true);
   });
 
   it('still selects on click without drag and not after a drag gesture', () => {

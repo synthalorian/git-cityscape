@@ -101,7 +101,8 @@ export class Treemap2D {
   private scale(): number {
     const w = this.canvas.width / this.dpr;
     const h = this.canvas.height / this.dpr;
-    return (Math.min(w, h - 140) / CITY_SIZE) * 0.9 * this.zoom;
+    const span = Math.max(1, Math.min(w, h - 140));
+    return (span / CITY_SIZE) * 0.9 * this.zoom;
   }
 
   private origin(): [number, number] {
