@@ -63,6 +63,8 @@ export class Treemap2D {
         this.cb.onSelect(this.model.fileAt(x, y));
       }
     });
+    this.canvas.addEventListener('pointercancel', () => { this.drag = null; });
+    this.canvas.addEventListener('lostpointercapture', () => { this.drag = null; });
     this.canvas.addEventListener('pointerleave', () => this.cb.onHover(-1, 0, 0));
     this.canvas.addEventListener('dblclick', () => this.resetView());
   }
@@ -74,6 +76,7 @@ export class Treemap2D {
 
   setVisible(v: boolean): void {
     this.visible = v;
+    if (!v) this.drag = null;
     this.canvas.style.display = v ? 'block' : 'none';
     if (v) this.resize();
   }
