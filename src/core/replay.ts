@@ -55,7 +55,8 @@ export class Replayer {
     this.history = history;
     this.nFiles = history.files.length;
     this.nCommits = history.commits.length;
-    this.snapshotInterval = Math.max(1, opts.snapshotInterval ?? 200);
+    const interval = opts.snapshotInterval ?? 200;
+    this.snapshotInterval = Number.isFinite(interval) ? Math.max(1, Math.floor(interval)) : 200;
     this.lines = new Int32Array(this.nFiles);
     this.exists = new Uint8Array(this.nFiles);
     this.binary = new Uint8Array(this.nFiles);

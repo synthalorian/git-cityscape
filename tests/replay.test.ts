@@ -170,6 +170,67 @@ describe('Replayer', () => {
     expect(r.index).toBe(-1);
     expect(r.totals()).toEqual({ files: 0, lines: 0 });
   });
+
+  it('normalizes non-integer, non-finite and non-positive snapshot intervals', () => {
+    const demo = generateDemoHistory({ commits: 60, seed: 11 });
+    const linear = new Replayer(demo, { snapshotInterval: 1_000_000 });
+    for (const snapshotInterval of [Number.NaN, Infinity, 0, -4, 2.5]) {
+      const r = new Replayer(demo, { snapshotInterval });
+      expect(Number.isInteger(r.snapshotInterval)).toBe(true);
+      expect(r.snapshotInterval).toBeGreaterThanOrEqual(1);
+      expect(r.index).toBe(-1);
+      for (const target of [5, -1, 19, 3, 59, 20, 0]) {
+        r.seek(target);
+        linear.seek(target);
+        expect(r.index).toBe(linear.index);
+        expect(Array.from(r.lines)).toEqual(Array.from(linear.lines));
+        expect(Array.from(r.exists)).toEqual(Array.from(linear.exists));
+      }
+    }
+  });
+
+  it('follows chained renames across reused paths without crossing incarnations', () => {
+    const r = new Replayer(
+      hist(
+        ['a', 'b', 'c'],
+        [
+          [1, 0, 'add a', 'h0', [[0, 5, 0]]],
+          [2, 0, 'a -> b', 'h1', [[1, 0, 0, 0]]],
+          [3, 1, 'new a', 'h2', [[0, 3, 0]]],
+          [4, 0, 'b -> c', 'h3', [[2, 0, 0, 1]]],
+          [5, 0, 'edit c', 'h4', [[2, 2, 1]]],
+          [6, 0, 'del c', 'h5', [[2, 0, 6, -1]]],
+          [7, 1, 'a -> b again', 'h6', [[1, 0, 0, 0]]],
+        ],
+      ),
+    );
+    expect(r.historyOf(2, 5)).toEqual([0, 1, 3, 4, 5]);
+    expect(r.historyOf(1, 6)).toEqual([2, 6]);
+    expect(r.historyOf(0, 6)).toEqual([2]);
+
+    r.seek(5);
+    expect(r.exists[2]).toBe(0);
+    expect(r.historyOf(2)).toEqual([0, 1, 3, 4, 5]);
+    expect(Object.fromEntries(r.authorsOf(2, 4))).toEqual({ 0: 4 });
+  });
+
+  it('excludes binary line placeholders from totals and resets binary sizes on text deltas', () => {
+    const r = new Replayer(
+      hist(['img.png', 'note.txt'], [
+        [1, 0, 'add', 'h0', [[0, -1, -1], [1, 10, 0]]],
+        [2, 0, 'edit binary', 'h1', [[0, -1, -1]]],
+        [3, 0, 'binary to text delta', 'h2', [[0, 4, 2]]],
+      ]),
+    );
+    r.seek(1);
+    expect(r.totals()).toEqual({ files: 2, lines: 10 });
+    expect(r.binary[0]).toBe(1);
+    expect(r.lines[0]).toBe(BINARY_LINES);
+    r.seek(2);
+    expect(r.binary[0]).toBe(0);
+    expect(r.lines[0]).toBe(2);
+    expect(r.totals()).toEqual({ files: 2, lines: 12 });
+  });
 });
 
 describe('demo history', () => {

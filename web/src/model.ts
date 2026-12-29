@@ -26,7 +26,7 @@ const SPECIAL_NAMES = new Set(['makefile', 'dockerfile', 'license', 'readme', 'g
 export function extOf(path: string): string {
   const base = path.slice(path.lastIndexOf('/') + 1);
   const dot = base.lastIndexOf('.');
-  if (dot <= 0) return SPECIAL_NAMES.has(base.toLowerCase()) ? base.toLowerCase() : '(none)';
+  if (dot <= 0 || dot === base.length - 1) return SPECIAL_NAMES.has(base.toLowerCase()) ? base.toLowerCase() : '(none)';
   return base.slice(dot + 1).toLowerCase();
 }
 

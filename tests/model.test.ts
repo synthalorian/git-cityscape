@@ -1,6 +1,8 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { History } from '../src/core/types';
-import { CITY_SIZE, CityModel, MAX_HEIGHT, MIN_HEIGHT } from '../web/src/model';
+import { CITY_SIZE, CityModel, extOf, hexToRgb, MAX_HEIGHT, MIN_HEIGHT } from '../web/src/model';
+
+afterEach(() => vi.restoreAllMocks());
 
 describe('CityModel', () => {
   it('defaults to sqrt so ordinary files remain visible beside a large history file', () => {
@@ -57,5 +59,77 @@ describe('CityModel', () => {
     expect(lots[1 * 4 + 2] * lots[1 * 4 + 3]).toBeGreaterThan(0);
     m.seek(0);
     expect(m.height(m.replayer.lines[1])).toBe(MIN_HEIGHT);
+  });
+
+  it('derives extensions from basenames without treating trailing dots or dotfiles as extensions', () => {
+    expect(extOf('src/app.ts')).toBe('ts');
+    expect(extOf('Archive.TAR.GZ')).toBe('gz');
+    expect(extOf('Makefile')).toBe('makefile');
+    expect(extOf('.gitignore')).toBe('(none)');
+    expect(extOf('a.b/file')).toBe('(none)');
+    expect(extOf('trailing.')).toBe('(none)');
+  });
+
+  it('tracks version bumps, author colors, recency decay and lot hit-testing', () => {
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    const h: History = {
+      version: 1,
+      repo: 'r',
+      generatedAt: '',
+      authors: ['Ann', 'Bob'],
+      files: ['src/a.ts', 'b.png'],
+      commits: [
+        [1, 0, 'add', 'h0', [[0, 10, 0], [1, -1, -1]]],
+        [2, 1, 'edit a', 'h1', [[0, 5, 0]]],
+        [3, 1, 'del a', 'h2', [[0, 0, 15, -1]]],
+      ],
+    };
+    const m = new CityModel(h);
+    expect(m.authorLegend.map((e) => [e.label, e.count])).toEqual([
+      ['Bob', 2],
+      ['Ann', 1],
+    ]);
+    expect(m.extLegend.map((e) => [e.label, e.count])).toEqual([
+      ['.ts', 1],
+      ['.png', 1],
+    ]);
+
+    const expectRgb = (actual: ArrayLike<number>, expected: [number, number, number], offset = 0) => {
+      for (let i = 0; i < 3; i++) expect(actual[offset + i]).toBeCloseTo(expected[i], 6);
+    };
+
+    m.setColorMode('author');
+    const out = new Float32Array(6).fill(-1);
+    m.color(0, out, 3);
+    expectRgb(out, hexToRgb('#8a7fb8'), 3);
+    expect(Array.from(out.slice(0, 3))).toEqual([-1, -1, -1]);
+
+    const v0 = m.version;
+    m.seek(0);
+    expect(m.version).toBe(v0 + 1);
+    m.seek(0);
+    expect(m.version).toBe(v0 + 1);
+
+    expect(m.recency(0)).toBe(1);
+    m.setColorMode('ext');
+    m.color(0, out, 0);
+    expectRgb(out, hexToRgb(m.extColors.get('ts')!));
+
+    m.glowDecay = 10;
+    m.seek(1);
+    expect(m.recency(0)).toBe(1);
+    expect(m.recency(1)).toBeCloseTo(Math.exp(-1 / 10), 10);
+    m.setColorMode('author');
+    m.color(0, out, 0);
+    expectRgb(out, hexToRgb(m.authorColors[1]));
+
+    const lots = m.layout.lots;
+    const cx = lots[0] + lots[2] / 2;
+    const cy = lots[1] + lots[3] / 2;
+    expect(m.fileAt(cx, cy)).toBe(0);
+    m.seek(2);
+    expect(m.recency(0)).toBe(0);
+    expect(m.fileAt(cx, cy)).toBe(-1);
+    expect(m.fileAt(-100, -100)).toBe(-1);
   });
 });
