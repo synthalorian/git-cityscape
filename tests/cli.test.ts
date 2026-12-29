@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -232,6 +232,61 @@ describe('withRepo and extraction boundaries', () => {
     expect(map.get(nulAt8000)).toBe(1);
     expect(map.get(tree)).toBeNull();
     expect(map.get(missing)).toBeNull();
+  });
+
+  it('fetches non-branch refs and branches from remotes and removes temporary clones', async () => {
+    const src = join(base, 'remote-work');
+    const remote = join(base, 'remote.git');
+    mkdirSync(src);
+    git(src, 'init', '-q', '-b', 'main');
+    git(src, 'config', 'user.name', 'Tess Ter');
+    git(src, 'config', 'user.email', 'tess@example.com');
+    git(src, 'config', 'commit.gpgsign', 'false');
+    writeFileSync(join(src, 'a.txt'), 'base\n');
+    git(src, 'add', '-A');
+    git(src, 'commit', '-qm', 'base commit');
+    git(src, 'checkout', '-qb', 'pr-branch');
+    writeFileSync(join(src, 'pr.txt'), 'pull request\n');
+    git(src, 'add', '-A');
+    git(src, 'commit', '-qm', 'pr work');
+    git(src, 'checkout', '-qb', 'feature', 'main');
+    writeFileSync(join(src, 'feat.txt'), 'feature\n');
+    git(src, 'add', '-A');
+    git(src, 'commit', '-qm', 'feature work');
+    git(src, 'checkout', '-q', 'main');
+    git(base, 'clone', '-q', '--bare', src, remote);
+
+    const gitInRemote = (...args: string[]) =>
+      execFileSync('git', args, { cwd: remote, env, stdio: ['ignore', 'pipe', 'pipe'] }).toString();
+    const prSha = gitInRemote('rev-parse', 'pr-branch').trim();
+    gitInRemote('update-ref', 'refs/pull/1/head', prSha);
+    gitInRemote('branch', '-qD', 'pr-branch');
+
+    const url = pathToFileURL(remote).href;
+    const cityscapeTemps = () =>
+      new Set(readdirSync(tmpdir()).filter((n) => n.startsWith('git-cityscape-')));
+    const before = cityscapeTemps();
+
+    const pullSubjects = await withRepo(url, { quiet: true, rev: 'refs/pull/1/head' }, async (d, _name, signal) => {
+      const h = await extractHistory(d, { rev: 'refs/pull/1/head', signal });
+      return h.commits.map((c) => c[2]);
+    });
+    expect(pullSubjects).toEqual(['base commit', 'pr work']);
+
+    const featureSubjects = await withRepo(url, { quiet: true, rev: 'feature' }, async (d, _name, signal) => {
+      const h = await extractHistory(d, { rev: 'feature', signal });
+      return h.commits.map((c) => c[2]);
+    });
+    expect(featureSubjects).toEqual(['base commit', 'feature work']);
+
+    await expect(
+      withRepo(url, { quiet: true, rev: 'refs/missing/thing' }, (d, _name, signal) =>
+        extractHistory(d, { rev: 'refs/missing/thing', signal }),
+      ),
+    ).rejects.toThrow(/Unknown revision/);
+
+    const after = cityscapeTemps();
+    expect([...after].filter((n) => !before.has(n))).toEqual([]);
   });
 
   it('isolates fixture commits from ambient git identity and repository env vars', () => {

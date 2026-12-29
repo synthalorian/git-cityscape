@@ -14,6 +14,26 @@ export function repoNameFromSpec(spec: string): string {
   return cleaned.split(/[/:\\]/).pop() || 'repository';
 }
 
+async function resolvesToCommit(dir: string, rev: string, signal: AbortSignal): Promise<boolean> {
+  try {
+    await runGit(dir, ['rev-parse', '--verify', '--quiet', `${rev}^{commit}`], { signal });
+    return true;
+  } catch (err) {
+    if (signal.aborted) throw err;
+    return false;
+  }
+}
+
+async function isValidRefname(dir: string, ref: string, signal: AbortSignal): Promise<boolean> {
+  try {
+    await runGit(dir, ['check-ref-format', ref], { signal });
+    return true;
+  } catch (err) {
+    if (signal.aborted) throw err;
+    return false;
+  }
+}
+
 export interface OpenRepoOptions {
   /** Use a blobless partial clone (git fetches blobs lazily while diffing; slower for large histories). */
   blobless?: boolean;
@@ -80,14 +100,20 @@ export async function withRepo<T>(
     await runGit(tmp, args, { signal });
     if (opts.rev !== undefined) {
       await runGit(target, ['fetch', '--quiet', '--tags', 'origin'], { signal });
-      try {
-        await runGit(target, ['rev-parse', '--verify', '--quiet', `${opts.rev}^{commit}`], { signal });
-      } catch (err) {
-        if (signal.aborted) throw err;
+      if (!(await resolvesToCommit(target, opts.rev, signal))) {
         // Not reachable from branches or tags (e.g. a commit id or a ref like refs/pull/1/head).
-        await runGit(target, ['fetch', '--quiet', 'origin', opts.rev], { signal }).catch((e: unknown) => {
+        // Plain `fetch origin <ref>` only writes FETCH_HEAD, so materialize full ref names locally.
+        await runGit(target, ['fetch', '--quiet', 'origin', '--', opts.rev], { signal }).catch((e: unknown) => {
           if (signal.aborted) throw e;
         });
+        if (
+          opts.rev.startsWith('refs/') &&
+          !(await resolvesToCommit(target, opts.rev, signal)) &&
+          (await resolvesToCommit(target, 'FETCH_HEAD', signal)) &&
+          (await isValidRefname(target, opts.rev, signal))
+        ) {
+          await runGit(target, ['update-ref', opts.rev, 'FETCH_HEAD'], { signal });
+        }
       }
     }
     return await fn(target, repoNameFromSpec(spec), signal);
