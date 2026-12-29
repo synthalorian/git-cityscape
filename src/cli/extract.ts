@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import {
+  createLosslessUtf8Decoder,
   HistoryBuilder,
   LOG_FORMAT,
   LogStreamParser,
@@ -48,13 +49,16 @@ function completion(child: ChildProcess, what: string): Promise<void> {
   });
 }
 
-export async function runGit(cwd: string, args: string[], opts: GitOptions = {}): Promise<string> {
+async function runGitBuffer(cwd: string, args: string[], opts: GitOptions): Promise<Buffer> {
   const child = spawnGit(cwd, args, opts.signal);
-  let out = '';
-  child.stdout!.setEncoding('utf8');
-  child.stdout!.on('data', (d: string) => (out += d));
+  const chunks: Buffer[] = [];
+  child.stdout!.on('data', (d: Buffer) => chunks.push(d));
   await completion(child, args.find((a) => !a.startsWith('-') && !a.includes('=')) ?? args[0]);
-  return out;
+  return Buffer.concat(chunks);
+}
+
+export async function runGit(cwd: string, args: string[], opts: GitOptions = {}): Promise<string> {
+  return (await runGitBuffer(cwd, args, opts)).toString('utf8');
 }
 
 /** Throws unless `rev` is syntactically a single revision (not a range, negation or option). */
@@ -127,10 +131,11 @@ async function streamLog(repoDir: string, rev: string, opts: ExtractOptions): Pr
     commits.push(c);
     if (opts.onProgress && commits.length % 1000 === 0) opts.onProgress(commits.length);
   });
+  const decoder = createLosslessUtf8Decoder();
   const child = spawnGit(repoDir, logArgs(rev, opts.maxCommits), opts.signal);
-  child.stdout!.setEncoding('utf8');
-  child.stdout!.on('data', (d: string) => parser.push(d));
+  child.stdout!.on('data', (d: Buffer) => parser.push(decoder.push(d)));
   await completion(child, 'log');
+  parser.push(decoder.flush());
   parser.end();
   return commits;
 }
@@ -140,18 +145,20 @@ async function baselineCommit(repoDir: string, oldest: RawCommit, opts: GitOptio
   const parent = await verifyCommit(repoDir, `${oldest.hash}^1`, opts);
   if (!parent) return null;
   const emptyTree = (await runGit(repoDir, ['mktree'], opts)).trim();
-  const out = await runGit(
+  const out = await runGitBuffer(
     repoDir,
     ['-c', 'core.quotepath=off', 'diff', '--no-color', '--no-ext-diff', '--numstat', '-z', '--no-renames', emptyTree, parent, '--'],
     opts,
   );
+  const decoder = createLosslessUtf8Decoder();
+  const numstatText = decoder.push(out) + decoder.flush();
   return {
     hash: parent,
     ts: Math.max(0, oldest.ts - 1),
     authorName: '(history before window)',
     authorEmail: '',
     subject: 'Baseline: repository state before the extracted window',
-    entries: parseZNumstat(out),
+    entries: parseZNumstat(numstatText),
     deleted: [],
   };
 }

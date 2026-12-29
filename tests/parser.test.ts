@@ -8,6 +8,7 @@ import { withRepo } from '../src/cli/repo';
 import { pathToFileURL } from 'node:url';
 import {
   expandRenamePath,
+  createLosslessUtf8Decoder,
   HistoryBuilder,
   LogStreamParser,
   parseLog,
@@ -193,6 +194,80 @@ describe('-z log stream parsing', () => {
     p.end();
     expect(chunked).toEqual(whole);
     expect(whole).toHaveLength(2);
+  });
+});
+
+describe('createLosslessUtf8Decoder', () => {
+  it('decodes valid UTF-8 and round-trips invalid bytes losslessly across arbitrary chunk splits', () => {
+    const bytes = new Uint8Array([
+      0x63, 0x61, 0x66, 0xc3, 0xa9, 0x2f, // "café/"
+      0xe2, 0x82, 0xac, // euro sign
+      0xef, 0xbf, 0xbd, // literal U+FFFD
+      0xe9, // invalid lone byte 0xe9
+      0x2e, 0x74, 0x78, 0x74, 0x00,
+      0xe8, // invalid lone byte 0xe8
+      0x00,
+      0xed, 0xa0, 0x80, // CESU-8 encoded surrogate (invalid UTF-8)
+      0xf0, 0x9f, 0x8e, // truncated 4-byte sequence at end
+    ]);
+    for (let split = 0; split <= bytes.length; split++) {
+      const d = createLosslessUtf8Decoder();
+      const text = d.push(bytes.subarray(0, split)) + d.push(bytes.subarray(split)) + d.flush();
+      const expected =
+        'café/€\ufffd' + String.fromCharCode(0xdce9) + '.txt\0' + String.fromCharCode(0xdce8) + '\0' +
+        String.fromCharCode(0xdced, 0xdca0, 0xdc80) +
+        String.fromCharCode(0xdcf0, 0xdc9f, 0xdc8e);
+      expect(text).toBe(expected);
+    }
+
+    // Byte-by-byte feeding must give the same result as one chunk.
+    const d = createLosslessUtf8Decoder();
+    let text = '';
+    for (const b of bytes) text += d.push(Uint8Array.of(b));
+    text += d.flush();
+    expect(text.includes('\ufffd')).toBe(true); // only the literal U+FFFD survives
+    expect(text.indexOf(String.fromCharCode(0xdce9))).toBeGreaterThan(text.indexOf('\ufffd'));
+  });
+
+  it('keeps non-UTF-8 path tokens distinct through LogStreamParser and JSON', () => {
+    const enc = new TextEncoder();
+    const p1 = new Uint8Array([...enc.encode('caf'), 0xe9, ...enc.encode('.txt')]);
+    const p2 = new Uint8Array([...enc.encode('caf'), 0xe8, ...enc.encode('.txt')]);
+    const tokens = [
+      enc.encode(`${RS}${'a'.repeat(40)}`),
+      enc.encode('1'),
+      enc.encode('A'),
+      enc.encode('a@x'),
+      enc.encode('init'),
+      enc.encode(`\n:000000 100644 ${Z40} ${B1} A`),
+      p1,
+      enc.encode(`:000000 100644 ${Z40} ${B1} A`),
+      p2,
+      new Uint8Array([...enc.encode('3\t0\t'), ...p1]),
+      new Uint8Array([...enc.encode('1\t0\t'), ...p2]),
+    ];
+    const bytes: number[] = [];
+    tokens.forEach((t, i) => {
+      if (i > 0) bytes.push(0);
+      bytes.push(...t);
+    });
+    const all = Uint8Array.from(bytes);
+    const commits: RawCommit[] = [];
+    const p = new LogStreamParser((c) => commits.push(c));
+    const dec = createLosslessUtf8Decoder();
+    for (let i = 0; i < all.length; i += 3) p.push(dec.push(all.subarray(i, i + 3)));
+    p.push(dec.flush());
+    p.end();
+    expect(commits).toHaveLength(1);
+    const b = new HistoryBuilder();
+    b.add(commits[0]);
+    const h = b.build();
+    expect(h.files).toHaveLength(2);
+    expect(h.files[0]).not.toBe(h.files[1]);
+    expect(h.commits[0][4]).toEqual([[0, 3, 0], [1, 1, 0]]);
+    const roundTripped = JSON.parse(JSON.stringify(h));
+    expect(roundTripped.files).toEqual(h.files);
+    expect(roundTripped.commits[0][4]).toEqual(h.commits[0][4]);
   });
 });
 
@@ -503,6 +578,43 @@ describe('extractHistory edge cases', () => {
     r.seek(1);
     expect(r.lines[a]).toBe(1);
     expect(r.totals()).toEqual({ files: 3, lines: 2 });
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps non-UTF-8 filenames distinct in real git extraction and baselines', async () => {
+    const { dir, git } = repo();
+    const p1 = Buffer.concat([Buffer.from(dir + '/caf'), Buffer.from([0xe9]), Buffer.from('.txt')]);
+    const p2 = Buffer.concat([Buffer.from(dir + '/caf'), Buffer.from([0xe8]), Buffer.from('.txt')]);
+    writeFileSync(p1, 'one\ntwo\nthree\n');
+    writeFileSync(p2, 'a\n');
+    git('add', '-A');
+    git('commit', '-qm', 'latin1 names');
+    writeFileSync(p2, 'a\nb\n');
+    writeFileSync(join(dir, 'later.txt'), 'x\n');
+    git('add', '-A');
+    git('commit', '-qm', 'edit second and add third');
+
+    const h = await extractHistory(dir);
+    expect(h.files).toHaveLength(3);
+    const unique = new Set(h.files);
+    expect(unique.size).toBe(3);
+    const r = new Replayer(h);
+    r.seek(0);
+    expect(r.totals()).toEqual({ files: 2, lines: 4 });
+    const f3 = h.files.findIndex((_, idx) => r.lines[idx] === 3);
+    const f1 = h.files.findIndex((_, idx) => r.lines[idx] === 1 && r.exists[idx]);
+    expect(f3).toBeGreaterThanOrEqual(0);
+    expect(f1).toBeGreaterThanOrEqual(0);
+    r.seek(1);
+    expect(r.totals()).toEqual({ files: 3, lines: 6 });
+    expect(r.lines[f3]).toBe(3);
+    expect(r.lines[f1]).toBe(2);
+
+    const hw = await extractHistory(dir, { maxCommits: 1 });
+    expect(hw.baseline).toBe(true);
+    const rw = new Replayer(hw);
+    rw.seek(0);
+    expect(rw.totals()).toEqual({ files: 2, lines: 4 });
+    expect(new Set(hw.files).size).toBe(3);
   });
 
   it('cancels running git processes through the abort signal', async () => {

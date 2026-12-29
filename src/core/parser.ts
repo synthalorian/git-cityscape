@@ -251,6 +251,80 @@ export class LogStreamParser {
   }
 }
 
+/**
+ * Incremental UTF-8 decoder for git byte streams. Valid UTF-8 decodes normally, while each invalid
+ * byte 0x80..0xFF becomes its corresponding low surrogate (0xDC80..0xDCFF). Valid UTF-8 can never
+ * produce surrogate code points, so distinct non-UTF-8 paths never collapse into one U+FFFD string
+ * (and JSON.stringify escapes lone surrogates, preserving them through serialization).
+ */
+export function createLosslessUtf8Decoder(): { push(chunk: Uint8Array): string; flush(): string } {
+  let pending = new Uint8Array(0);
+  const decode = (input: Uint8Array, final: boolean): string => {
+    let buf = input;
+    if (pending.length) {
+      const merged = new Uint8Array(pending.length + input.length);
+      merged.set(pending, 0);
+      merged.set(input, pending.length);
+      buf = merged;
+      pending = new Uint8Array(0);
+    }
+    const len = buf.length;
+    let out = '';
+    let i = 0;
+    while (i < len) {
+      const b0 = buf[i];
+      if (b0 < 0x80) {
+        out += String.fromCharCode(b0);
+        i++;
+        continue;
+      }
+      let need = 0;
+      let cp = 0;
+      let lo = 0x80;
+      let hi = 0xbf;
+      if (b0 >= 0xc2 && b0 <= 0xdf) {
+        need = 1;
+        cp = b0 & 0x1f;
+      } else if (b0 >= 0xe0 && b0 <= 0xef) {
+        need = 2;
+        cp = b0 & 0x0f;
+        if (b0 === 0xe0) lo = 0xa0;
+        else if (b0 === 0xed) hi = 0x9f;
+      } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+        need = 3;
+        cp = b0 & 0x07;
+        if (b0 === 0xf0) lo = 0x90;
+        else if (b0 === 0xf4) hi = 0x8f;
+      } else {
+        out += String.fromCharCode(0xdc00 + b0);
+        i++;
+        continue;
+      }
+      let j = 1;
+      for (; j <= need; j++) {
+        if (i + j >= len) break;
+        const bj = buf[i + j];
+        if (j === 1 ? bj < lo || bj > hi : bj < 0x80 || bj > 0xbf) break;
+        cp = (cp << 6) | (bj & 0x3f);
+      }
+      if (j <= need) {
+        if (i + j >= len && !final) break;
+        out += String.fromCharCode(0xdc00 + b0);
+        i++;
+        continue;
+      }
+      out += String.fromCodePoint(cp);
+      i += need + 1;
+    }
+    if (i < len) pending = buf.slice(i);
+    return out;
+  };
+  return {
+    push: (chunk) => decode(chunk, false),
+    flush: () => decode(new Uint8Array(0), true),
+  };
+}
+
 /** Parse a complete `git log --raw --numstat -z` output string in one go. */
 export function parseLog(output: string): RawCommit[] {
   const out: RawCommit[] = [];
