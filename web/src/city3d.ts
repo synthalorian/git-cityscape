@@ -194,7 +194,10 @@ export class City3D {
     el.addEventListener('pointermove', (e) => {
       if (!this.pointerDown) this.hoverPending = { x: e.clientX, y: e.clientY };
     });
-    el.addEventListener('pointerleave', () => this.cb.onHover(-1, 0, 0));
+    el.addEventListener('pointerleave', () => {
+      this.hoverPending = null;
+      this.cb.onHover(-1, 0, 0);
+    });
     el.addEventListener('dblclick', (e) => {
       const f = this.pick(e.clientX, e.clientY);
       if (f >= 0) this.focus(f);
@@ -218,6 +221,9 @@ export class City3D {
       this.resize();
       // Updates are suspended while hidden: resynchronize with the model on the next frame.
       this.lastVersion = -1;
+    } else {
+      this.hoverPending = null;
+      this.pointerDown = null;
     }
   }
 
@@ -434,7 +440,7 @@ export class City3D {
     if (this.hoverPending) {
       const { x, y } = this.hoverPending;
       this.hoverPending = null;
-      this.cb.onHover(this.pick(x, y), x, y);
+      if (this.visible) this.cb.onHover(this.pick(x, y), x, y);
     }
 
     if (!this.visible) return;
